@@ -25,33 +25,33 @@ const tool = (name, description, properties, required = [], constraints = {}) =>
 });
 
 const tools = [
-  tool('gemini_run', 'Start a Gemini Web turn asynchronously. Default waitMs=0 returns immediately with sessionId (g_...), runId (run_...), resolved settings and slots. Pass cwd, explicit files[], and/or gitDiff to inject local context without copying contents (binaries/oversized text upload via Scotty). Pass g_... to resume or cloud c_... to bind and continue. Hang one `gemini-run-wait --mode any <sessionId>:<runId> [...]` per batch and collect with gemini_wait({ targets, waitMs: 0 }).', {
-    prompt: { type: 'string', minLength: 1, description: 'Task prompt sent to Gemini.' },
-    cwd: { type: 'string', description: 'Absolute existing directory for resolving files[] and gitDiff.' },
-    files: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 1024 }, description: 'Explicit file paths within cwd.' },
+  tool('gemini_run', 'Start or resume an async Gemini Web turn (default waitMs=0). Pass cwd + files/gitDiff for local context; pass g_... or cloud c_... in sessionId to continue.', {
+    prompt: { type: 'string', minLength: 1, description: 'Task prompt.' },
+    cwd: { type: 'string', description: 'Absolute directory for files[] and gitDiff.' },
+    files: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 1024 }, description: 'File paths within cwd (code or media).' },
     gitDiff: {
-      description: 'Include git diff from cwd: "working", "staged", a git ref string, or { mode: "working"|"staged"|"ref", ref }.',
+      description: '"working", "staged", a git ref, or { mode: "working"|"staged"|"ref", ref }.',
       oneOf: [
         { type: 'string', minLength: 1, maxLength: 200 },
         { type: 'object', properties: { mode: choice(['working', 'staged', 'ref']), ref: { type: 'string', minLength: 1, maxLength: 200 } }, required: ['mode'], additionalProperties: false },
       ],
     },
-    model: { type: 'string', minLength: 1, maxLength: 80, default: c.defaultModel, description: 'Alias (carbon|neon|helium|auto), display name, or 16-hex modeId.' },
+    model: { type: 'string', minLength: 1, maxLength: 80, default: c.defaultModel, description: 'carbon|neon|helium|auto, display name, or 16-hex modeId.' },
     reasoningEffort: choice(['low', 'medium', 'high', 'auto'], c.defaultReasoningEffort),
-    sessionId: { ...runSessionSchema, description: 'Local g_... to resume, or cloud c_... to bind (returns canonical g_...).' },
+    sessionId: { ...runSessionSchema, description: 'Local g_... or cloud c_... to continue.' },
     label: { type: 'string', maxLength: 80 },
     waitMs: integer(0, c.maxWaitMs, 0),
-    timeoutMs: { ...integer(1, c.maxTimeoutMs), description: `Wall-clock limit in ms (default by model: helium 120000, neon 600000, carbon 1200000; max ${c.maxTimeoutMs}).` },
+    timeoutMs: { ...integer(1, c.maxTimeoutMs), description: `Limit in ms (defaults: helium 120s, neon 600s, carbon 1200s; max ${c.maxTimeoutMs}).` },
   }, ['prompt']),
-  tool('gemini_wait', `Snapshot target turns and collect results alongside slots. Use targets for exact (sessionId, runId) pairs across resumes. Routed owner-dead turns are automatically taken over via hNvQHb in the background without acquiring a slotLock. Terminal output shares a ${c.maxBatchInlineChars}-char water-filled budget (up to ${c.maxInlineOutputChars} each); read outputPath for the full answer when truncated.`, {
+  tool('gemini_wait', `Snapshot or wait for runs. Prefer targets for exact (sessionId, runId) pairs. Inline output shares ${c.maxBatchInlineChars} chars (${c.maxInlineOutputChars} max each); read outputPath if truncated.`, {
     targets: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'object', properties: { sessionId: sidSchema, runId: { type: 'string', pattern: runIdPattern.source } }, required: ['sessionId', 'runId'], additionalProperties: false } },
     sessionIds: idsSchema,
     mode: choice(['any', 'all'], 'any'),
     waitMs: integer(0, c.maxWaitMs, c.defaultWaitMs),
     includeOutput: { type: 'boolean', default: true },
-    recent: { ...integer(0, 20, 0), description: 'When sessionIds is omitted, also include up to N recently finished sessions.' },
+    recent: { ...integer(0, 20, 0), description: 'Include up to N recently finished sessions when sessionIds is omitted.' },
   }, [], { not: { anyOf: [{ required: ['targets', 'sessionIds'] }, { required: ['targets', 'recent'] }] } }),
-  tool('gemini_cancel', `Cancel active runs (stopping both local polling and the cloud Gemini generation via resumeToken) and wait up to ${c.cancelWaitMs} ms for finalization.`, {
+  tool('gemini_cancel', `Stop active runs (local and cloud) and wait up to ${c.cancelWaitMs} ms.`, {
     sessionIds: { ...idsSchema, minItems: 1 },
   }, ['sessionIds']),
 ];
@@ -442,7 +442,7 @@ async function run(a, signal) {
       ...(convId ? { conversationId: convId, webUrl: state.webUrl } : {}),
       resolved: { model: modelSpec.modelDisplay, modeCategory: modelSpec.modeCategory, reasoningEffort: modelSpec.effortKey, timeoutMs, context: ctx.stats },
       slots: store.slotSummary(),
-      next: 'Hang one background `gemini-run-wait --mode any <sessionId>:<runId> [...]` per batch and collect with gemini_wait({ targets, waitMs: 0 }), or call gemini_wait({ targets }).',
+      next: `Wait with \`gemini-run-wait --mode any ${sessionId}:${runId}\` then gemini_wait({ targets, waitMs: 0 }), or call gemini_wait({ targets }).`,
     };
   } finally { if (!transferred) { releaseSlot?.(); unlock?.(); } }
 }
@@ -572,7 +572,7 @@ function startMcpServer() {
     if (method === 'initialize') return {
       protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : '2024-11-05',
       capabilities: { tools: {} }, serverInfo: { name: 'gemini-run-mcp', version: '1.0.0' },
-      instructions: 'Launch Gemini Web turns with gemini_run (default waitMs=0) and keep each (sessionId, runId) pair. Pass cwd/files/gitDiff for local context. In hosts with background shell wakeup, hang one `gemini-run-wait --mode any <sessionId>:<runId> [...]` per batch and collect with gemini_wait({ targets, waitMs: 0 }); on reason="owner-dead", call gemini_wait({ targets }) to take over hNvQHb polling.',
+      instructions: 'Async Gemini Web tasks: launch with gemini_run (default waitMs=0). Where background shell wakeup exists, run one `gemini-run-wait --mode any <sessionId>:<runId> [...]` per batch instead of loop-polling, then collect with gemini_wait({ targets, waitMs: 0 }). On owner-dead, call gemini_wait({ targets }) to resume cloud polling.',
     };
     if (method === 'ping') return {};
     if (method === 'tools/list') return { tools };
