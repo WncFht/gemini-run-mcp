@@ -147,6 +147,10 @@ gemini-run-wait --data-dir /abs/path/to/data-dir --mode any --timeout-sec 1800 \
 npm test
 ```
 
+## 致谢
+
+本项目对 Gemini Web（BG3）WebChannel、`batchexecute`（`hNvQHb` / `otAQ7b`）与 Scotty 上传协议的理解与细节校准深度受益于开源项目 [`xsser/agx`](https://github.com/xsser/agx) 的前期逆向与工程实践，特此致谢。
+
 ## License
 
 [MIT](LICENSE)
