@@ -571,7 +571,7 @@ function startMcpServer() {
     const { method, params = {} } = message;
     if (method === 'initialize') return {
       protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : '2024-11-05',
-      capabilities: { tools: {} }, serverInfo: { name: 'gemini-run-mcp', version: '1.0.0' },
+      capabilities: { tools: {} }, serverInfo: { name: 'gemini-run-mcp', version: '1.1.0' },
       instructions: 'Async Gemini Web tasks: launch with gemini_run (default waitMs=0). Where background shell wakeup exists, run one `gemini-run-wait --mode any <sessionId>:<runId> [...]` per batch instead of loop-polling, then collect with gemini_wait({ targets, waitMs: 0 }). On owner-dead, call gemini_wait({ targets }) to resume cloud polling.',
     };
     if (method === 'ping') return {};
