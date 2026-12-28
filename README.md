@@ -1,53 +1,72 @@
 # gemini-run-mcp
 
-轻量、零依赖的单账号 Gemini Web 异步并发 MCP（Model Context Protocol）服务，基于原生 HTTP/2 与 WebChannel v8。通过 `gemini_run`、`gemini_wait`、`gemini_cancel` 三个正交工具调度并发任务，并附带纯只读伴生 CLI `gemini-run-wait`，让支持后台 shell 自动唤醒的宿主实现 0 轮询、低延迟收割。
+轻量、零依赖的 Gemini Web 异步并发 MCP 服务，把浏览器里的 Gemini（Ultra / Pro / 普通账号）直接变成 Antigravity、Claude Code、Codex 等宿主的云端并行 Subagent。
 
-## 特性
+提供 `gemini_run`、`gemini_wait`、`gemini_cancel` 三个正交工具，附带只读伴生 CLI `gemini-run-wait`，在支持后台命令自动唤醒的宿主中实现 **0 轮询、0 中间 Token 消耗** 的异步收割。
 
-- **默认非阻塞并行**：`gemini_run` 默认 `waitMs: 0` 立即返回 `sessionId`（`g_...`）、`runId`（`run_...`）与全局并发水位 `slots`；短任务也可显式传 `waitMs > 0` 单次拿结果。
-- **零抄写上下文投喂**：原生支持 `cwd`、`files[]` 与 `gitDiff`（`"working"` / `"staged"` / git ref 字符串 / `{ mode: "ref", ref }`）。二进制与超阈值文本自动走 Scotty 并行上传（进程内 6 小时去重缓存），小文本直接内联进 prompt。
-- **按轮次精确收取**：`gemini_wait` 同时支持 `sessionIds` 与精确轮次 `targets: [{ sessionId, runId }]`，即使会话已续接新轮次仍可从 `outputs/<runId>.json` 取回历史轮次与 `outputPath`；也支持在 `gemini_run` 中直接传入云端 `c_...` 绑定续聊。
-- **`ownerPid` + `owner-dead` 无死锁崩溃接管**：`server.mjs` 收到 `SIGTERM` / `SIGINT` / stdin EOF 时，未过 `ROUTED` 同步落盘 `failed`，已过 `ROUTED` 则保留云端坐标与 `status: "running"` 并清空 `ownerPid`（绝不发 `TYPE=terminate`）；`gemini-run-wait` 检测到 `owner-dead` 立刻以 `exit 0` 唤醒宿主，新 `server.mjs` 在 `gemini_wait` 中不抢 `slotLock` 直接后台拉起 `hNvQHb` 异步接管。
-- **单账号无感续期与透明降级**：支持原生 WebSocket CDP 登录与无头单飞续期（`auth.refresh.lock` + 10 秒冷却），终态结果强制附带 `actual: { model, thinkingLevel, modeCategory, slug, downgraded }` 与 `webUrl`。
-- **无常驻 Daemon 跨进程并发锁**：基于永久槽位文件与内核 `flock(2)`（Linux 调 `flock`，macOS 调内置 `/usr/bin/perl`）控制多窗口并发上限；零第三方 npm 依赖。
+## 核心特点
 
-## 环境要求
+- **非阻塞并发与 0 Token 唤醒**：`gemini_run` 默认立即返回 `(sessionId, runId)`；长思考任务在后台挂一条 `gemini-run-wait`，完成瞬间自动唤醒，不再浪费宿主模型的轮询配额。
+- **零抄写投喂本地文件与多模态**：直接传本地路径 `files`（代码、截图、PDF、音视频）和 `gitDiff`，由 MCP 服务端直读磁盘投喂，主模型无需把文件内容抄进上下文。
+- **原生 HTTP/2 通信与云端真值恢复**：零 `curl`、零第三方依赖，常驻 `node:http2` 多路复用并发；长任务断流或 MCP 重启后自动通过云端会话历史（`hNvQHb`）无损回捞结果，绝不丢任务。
+- **网页端双向接力**：每次调用返回对应的 `webUrl`（`gemini.google.com/app/...`），也可以把浏览器里聊到一半的 `c_...` 会话直接传给 `sessionId` 继续推进。
+- **单账号无感续期**：原生 WebSocket CDP 登录并维护独立浏览器配置目录，Cookie 轮转过期时自动无头刷新。
 
-- Node.js `>= 24.14.0`（纯内置模块，使用全局 `WebSocket` 与 `http.setGlobalProxyFromEnv`）
-- macOS（自带 `/usr/bin/perl`）或 Linux（util-linux `flock`）
-- 本机安装任意 Chromium 系浏览器（Chrome / Brave / Edge / Chromium），用于 `auth login` 与无头续期
+## 订阅、可用模型与思考强度
+
+登录时会自动同步当前账号实际可用的模型列表（随时可用 `gemini-run-mcp auth status` 查看）：
+
+| Google 订阅 | 可用模型（`model` 参数） | 说明 |
+| --- | --- | --- |
+| **Google AI Ultra** | `carbon`、`neon`、`helium`、`auto` | 解锁 Ultra 专属 `Carbon`（深度推理/复杂架构与代码二审） |
+| **Google AI Pro** | `neon`、`helium`、`auto` | 完整支持 `Neon High` 深度思考、代码审查、多模态读图与多轮续聊 |
+| **普通账号** | 按账号实际下发自动识别 | 以 `auth status` 实时列出的模型为准 |
+
+常用模型与思考强度（`reasoningEffort`）：
+
+- **模型**：`carbon`（Ultra 最强推理）· `neon`（Pro 均衡主力）· `helium`（Fast 快速响应/读图）· `auto`（轻量自动），也支持直接传模型展示名或 16 位 `modeId`。
+- **思考强度**：`high`（Extended 深度思考，默认）· `medium` · `low`（Standard 快速）· `auto`。
+- **透明归属**：每次结果都会返回服务端真实执行的 `actual: { model, thinkingLevel, downgraded }`，不会静默掩盖降级。
+
+## 通信与工作方式
+
+- **传输层**：基于 Node.js 原生 `node:http2` 长连接跑 Gemini WebChannel v8，默认走 `remy` 模式（实测在 Pro 与 Ultra 账号的单轮及多轮续聊中均最稳定，且完整保留 `Carbon High` / `Neon High` 深度思考）。支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（仅 `http://` 与 `https://`，不支持 `socks*://`）。
+- **上下文投喂**：小体积文本与 `gitDiff` 自动内联（0 额外上传耗时）；大文本以及图片/PDF/音视频自动走 Google Scotty 上传并做 6 小时进程内去重缓存。
+- **断流与重启恢复**：云端作业在拿到路由坐标后即持久化；遇到长思考中途断流、进程重启，自动切云端 `hNvQHb` 回捞完整正文并落盘到 `outputs/<runId>.md`。
+- **取消说明**：`gemini_cancel` 会立即中止本地接收、发送 `TYPE=terminate` 并释放并发槽；但 `remy` 模式下云端任务仍可能在后台跑完，可通过返回的 `webUrl` 查看。
 
 ## 快速开始
 
-克隆仓库并复制配置模板：
+**环境要求**：Node.js `>= 24.14.0`、macOS 或 Linux、本机已安装任意 Chromium 系浏览器（Chrome / Brave / Edge / Arc / Chromium）。
 
 ```bash
 git clone https://github.com/WncFht/gemini-run-mcp.git
 cd gemini-run-mcp
 cp config.example.json config.json
+npm link   # 注册全局命令 gemini-run-mcp 与 gemini-run-wait
 ```
 
-完成单账号认证（二选一）：
+完成账号登录：
 
 ```bash
-# 方式一：打开浏览器完成 Google 登录并保存 CDP Profile（推荐，支持后续无感续期）
-node ./server.mjs auth login
-# 多账号时可指定 --authuser <n>（例如 /u/1/）
-node ./server.mjs auth login --authuser 1
+# 推荐：打开专用浏览器登录 Google（保存独立 CDP Profile，后续过期自动无头续期）
+gemini-run-mcp auth login
 
-# 方式二：一次性导入现成 Cookie 文件或从本机 agx 账号迁移（同样支持 --authuser <n>）
-node ./server.mjs auth import --from-agx [account]
-# 或
-node ./server.mjs auth import --cookie /path/to/cookie.txt --authuser 0
+# 若 Chrome 同浏览器下登录了多个 Google 账号，可用 --authuser <n> 指定槽位（如 /u/1/）
+gemini-run-mcp auth login --authuser 1
 
-# 查看登录状态与实时可用模型
-node ./server.mjs auth status
+# 或直接导入现成 Cookie 文件 / 从旧 agx 迁移（同样支持 --authuser <n>）
+gemini-run-mcp auth import --cookie /path/to/cookie.txt --authuser 0
+gemini-run-mcp auth import --from-agx <account> --authuser 1
 
-# 手动无头刷新 Cookie 与 Bootstrap（依赖已保存的 CDP Profile，支持 --authuser <n>）
-node ./server.mjs auth refresh
+# 查看当前登录状态与该账号实时可用模型
+gemini-run-mcp auth status
+
+# 手动无头刷新 Cookie（依赖已建立的 CDP Profile）
+gemini-run-mcp auth refresh
 ```
 
-在 MCP 客户端配置（如 Antigravity / Claude Code 的 `mcp_config.json`）中注册 stdio 服务：
+在 MCP 客户端（Antigravity / Claude Code 等）的 `mcp_config.json` 中注册：
 
 ```json
 {
@@ -63,85 +82,39 @@ node ./server.mjs auth refresh
 }
 ```
 
-也可在目录内执行 `npm link`，之后直接使用 `gemini-run-mcp`（MCP 与 `auth` CLI）和 `gemini-run-wait`（伴生唤醒 CLI）。
+可选：将 [skill/SKILL.md](skill/SKILL.md) 链接到宿主的 skills 目录，让主 Agent 自动按最佳实践调用与收割。
 
-可选：将 [skill/SKILL.md](skill/SKILL.md) 链接或复制到宿主的 skills 目录，指导宿主如何高效委派与收割。
-
-## 工具接口
+## 使用方法
 
 | 工具 | 作用 | 常用参数 |
 | --- | --- | --- |
-| `gemini_run` | 启动新任务或续接已有会话（默认非阻塞立即返回） | `prompt`（必填）、`cwd`、`files`、`gitDiff`（`"working"` / `"staged"` / git ref 字符串 / `{ mode: "ref", ref }`）、`model`（`carbon\|neon\|helium\|auto`、display name 或 16 位 `modeId`）、`reasoningEffort`（`low\|medium\|high\|auto`）、`sessionId`（`g_...` 或云端 `c_...`）、`label`、`waitMs`（默认 `0`）、`timeoutMs` |
-| `gemini_wait` | 查状态、批量等待、接管 `owner-dead` 与收取结果 | `targets`（`[{ sessionId, runId }]`，与 `sessionIds`/`recent` 互斥）、`sessionIds`、`mode`（`"any"` \| `"all"`，默认 `"any"`）、`waitMs`（默认 `120000`，`0` 为瞬时轮询）、`includeOutput`（默认 `true`）、`recent`（`0..20`） |
-| `gemini_cancel` | 中止指定会话当前轮次并确认退出释放槽位 | `sessionIds`（必填非空数组） |
+| `gemini_run` | 启动新任务或续接会话（默认非阻塞立即返回） | `prompt`（必填）、`model`、`reasoningEffort`、`cwd`、`files`、`gitDiff`（`"working"` / `"staged"` / git ref / `{ mode: "ref", ref }`）、`sessionId`（`g_...` 或网页 `c_...`）、`label`、`waitMs` |
+| `gemini_wait` | 查进度、批量等待与收取正文（含 `outputPath`、`webUrl`、`actual`） | `targets`（`[{ sessionId, runId }]`）、`sessionIds`、`mode`（`"any"` \| `"all"`）、`waitMs`、`includeOutput`、`recent` |
+| `gemini_cancel` | 中止指定会话当前轮次并释放并发槽 | `sessionIds`（必填） |
 
-典型并发流程：
+推荐工作流（0 轮询）：
 
-1. 连续调用 `gemini_run` 启动 2–3 个任务，立即获取各自的 `(sessionId, runId)` 与 `slots: { active, limit }`。
-2. 先执行主模型自己的独立工作；如需查看进展可调用 `gemini_wait({ waitMs: 0, includeOutput: false })` 读取 `phase`、`sinceUpdateSec`、`statusUpdates`、`thoughtHeaders` 与 240 字 `preview`。
-3. 收取结果时调用 `gemini_wait({ targets: [...], mode: "any", waitMs: 120000 })`，按水填充预算返回 `output` 与完整 `outputPath`，以及 `actual`、`webUrl`、`blockingCard`（当 `status === "needs_input"` 时）。
-4. 追问或切换模型时，传原 `sessionId`（`g_...` 或云端 `c_...`）和新 `prompt` 再次调用 `gemini_run`。
+1. 调用 1～3 次 `gemini_run` 并行派发任务（带 `cwd` / `files` / `gitDiff`），立刻拿到 `(sessionId, runId)`。
+2. 在后台挂一条只读守望命令：
+   ```bash
+   gemini-run-wait --mode any g_aaaaaaaaaaaaaaaa:run_1111111111111111 [...]
+   ```
+   任一任务完成、需要输入（`needs_input`）或属主进程退出（`owner-dead`）时会立刻退出唤醒宿主（退出码：`0` 就绪/超时、`2` 参数或目录错、`3` 目标不存在、`130`/`143` 信号中断）。
+3. 唤醒后调用一次 `gemini_wait({ targets: [...], waitMs: 0 })` 收取正文与完整归档文件 `outputPath`；若要追问，带原 `sessionId` 再调 `gemini_run` 即可。
 
-> 说明：`gemini_cancel` 会中止本地流/轮询并发送 `TYPE=terminate`；对 `chat` 模式可停止云端生成，但实测 `remy`（Agent 模式）云端任务可能仍在后台完成，可按返回的 `webUrl` 核对。
+## 常用配置
 
-## 伴生唤醒 CLI（`gemini-run-wait`）
-
-在支持后台 shell 命令退出自动唤醒的宿主中，每个逻辑批次只需挂起 **1 个** `gemini-run-wait`，实现 **0 轮询、0 中间上下文消耗**：
-
-```bash
-gemini-run-wait --data-dir /abs/path/to/data-dir --mode any --timeout-sec 1800 \
-  g_aaaaaaaaaaaaaaaa:run_1111111111111111 \
-  g_bbbbbbbbbbbbbbbb:run_2222222222222222
-```
-
-- **纯只读监听**：使用 `fs.watch(sessionsDir)`（20ms 防抖）+ 1 秒兜底，不创建目录、不触碰锁文件；终态集合包含 `needs_input`。
-- **`owner-dead` 提前唤醒**：若任一目标处于 `running` 且 `ownerPid` 缺失或已退出，立即以 `exit 0` 输出 `reason: "owner-dead"`，唤醒宿主调 `gemini_wait` 接管 `hNvQHb`（或将未路由轮次标为 `stale`）。
-- **退出码**：`0` 表示 `ready` / `owner-dead` / `timeout`；`2` 表示参数错误或数据目录不可读；`3` 表示目标不存在（`reason: "not-found"`）；`130` / `143` 表示 `SIGINT` / `SIGTERM`。
-
-## 配置与环境变量
-
-默认值见 [config.example.json](config.example.json)。未设置 `GEMINI_MCP_CONFIG` 时读取同目录 `config.json`，不存在则回退内置默认值。
-
-| 环境变量 | 说明 |
-| --- | --- |
-| `GEMINI_MCP_CONFIG` | 自定义 JSON 配置文件路径。 |
-| `GEMINI_MCP_DATA_DIR` | 运行时数据目录（含 `auth.json`、`cdp-profile/`、`slots/`、`sessions/`、`outputs/`），默认 `$XDG_STATE_HOME/gemini-run-mcp` 或 `~/.local/state/gemini-run-mcp`。 |
-| `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 代理设置；优先使用 `config.proxy`（仅支持 `http://` 与 `https://`，显式拒绝 `socks*://`）。 |
-
-核心配置项：
+未设置 `GEMINI_MCP_CONFIG` 时读取同目录 `config.json`；默认数据目录为 `~/.local/state/gemini-run-mcp`（可用 `GEMINI_MCP_DATA_DIR` 覆盖）。日常只需关注以下几项（完整参数见 [config.example.json](config.example.json)）：
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `dataDir` | `""` | 自定义运行时数据目录；留空时使用默认 XDG 目录。 |
-| `proxy` | `""` | 统一代理 URL（同时作用于 `node:http2` CONNECT 隧道与 `fetch`）。 |
-| `defaultModel` / `defaultReasoningEffort` | `"auto"` / `"high"` | 默认模型与推理强度（`low` / `medium` / `high` / `auto`）。 |
-| `featureMode` | `"remy"` | 默认会话模式（`remy` 为 Agent 模式，`chat` 为普通对话模式）。 |
-| `maxConcurrent` | `3` | 跨窗口共享的最大并发任务槽数。 |
-| `defaultWaitMs` / `maxWaitMs` | `120000` / `150000` | `gemini_wait` 默认与最大阻塞等待时长（毫秒）。 |
-| `timeoutMs` / `maxTimeoutMs` | `600000` / `1800000` | 兜底默认与硬上限总超时（毫秒）；按模型档位默认为 `helium: 120s`、`neon: 600s`、`carbon: 1200s`。 |
-| `maxInlineBytes` | `49152` | 文本与 `gitDiff` URL 编码后内联阈值；超出则改走 Scotty 上传。 |
-| `maxInlineOutputChars` / `maxBatchInlineChars` | `12000` / `24000` | 单条与整批水填充内联正文上限；超限时返回首尾片段与完整 `outputPath`。 |
-| `autoRefresh` / `browser` | `true` / `""` | 遇鉴权失效时是否自动无头单飞续期，以及浏览器二进制提示（留空自动探测）。 |
-| `cancelWaitMs` | `3000` | `gemini_cancel` 等待终态落盘与锁释放的上限（毫秒）。 |
+| `defaultModel` | `"auto"` | 默认模型（Ultra 可改为 `"carbon"` 或 `"neon"`，Pro 可改为 `"neon"`） |
+| `defaultReasoningEffort` | `"high"` | 默认思考强度（`low` / `medium` / `high` / `auto`） |
+| `maxConcurrent` | `3` | 跨窗口共享的最大并行任务数 |
+| `proxy` | `""` | 代理地址（留空自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`） |
+| `autoRefresh` | `true` | Cookie 过期时自动无头刷新（需先跑过 `auth login`） |
 
-## 项目结构与测试
-
-```text
-├── config.example.json  # 示例配置
-├── package.json         # ESM 与 gemini-run-mcp / gemini-run-wait 入口定义
-├── protocol.mjs         # 协议常量、最小 Protobuf、WebChannel 帧解析与快照提取
-├── auth.mjs             # 单账号 auth.json、原生 WS CDP 登录/单飞续期与 Bootstrap
-├── transport.mjs        # HTTP/2 连接池、统一代理、WebChannel 流、hNvQHb 与 Scotty
-├── context.mjs          # 显式 files[] 与 gitDiff 读取、魔数嗅探与上传路由
-├── run-reader.mjs       # 纯只读轮次状态读取与 ownerPid 存活探测
-├── store.mjs            # 配置加载、flock 双锁、归档快照与水填充预算
-├── server.mjs           # CLI 分发（mcp / auth）、3 工具路由与优雅停机接管
-├── wait.mjs             # 零依赖只读伴生唤醒 CLI（gemini-run-wait）
-├── skill/SKILL.md       # 可选宿主技能说明
-└── test.mjs             # 离线单测与 Mock 集成测试
-```
-
-运行测试：
+## 测试
 
 ```bash
 npm test
