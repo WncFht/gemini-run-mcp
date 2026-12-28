@@ -13,5 +13,6 @@
   "maxInlineOutputChars": 12000,
   "maxBatchInlineChars": 24000,
   "autoRefresh": true,
-  "browser": ""
+  "browser": "",
+  "cancelWaitMs": 3000
 }
