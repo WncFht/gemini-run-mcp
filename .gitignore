@@ -1,0 +1,7 @@
+# Local deployment configuration (may contain private paths or proxy settings)
+config.json
+
+# OS & logs
+.DS_Store
+*.log
+node_modules/

@@ -1,0 +1,17 @@
+{
+  "dataDir": "",
+  "proxy": "",
+  "defaultModel": "auto",
+  "defaultReasoningEffort": "high",
+  "featureMode": "remy",
+  "maxConcurrent": 3,
+  "defaultWaitMs": 120000,
+  "maxWaitMs": 150000,
+  "timeoutMs": 600000,
+  "maxTimeoutMs": 1800000,
+  "maxInlineBytes": 49152,
+  "maxInlineOutputChars": 12000,
+  "maxBatchInlineChars": 24000,
+  "autoRefresh": true,
+  "browser": ""
+}
