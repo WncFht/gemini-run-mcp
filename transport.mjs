@@ -270,7 +270,13 @@ function abortableSleep(ms, signal) {
 }
 
 async function h2Request(pool, origin, headers, body = null, { timeoutMs = 20000, signal } = {}) {
+  const abortErr = () => (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+  if (signal?.aborted) throw abortErr();
   const { session, release } = await pool.acquire(origin);
+  if (signal?.aborted) {
+    release();
+    throw abortErr();
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     let req = null;
@@ -291,9 +297,10 @@ async function h2Request(pool, origin, headers, body = null, { timeoutMs = 20000
     }, timeoutMs);
     const onAbort = () => {
       try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ }
-      finish(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+      finish(abortErr());
     };
     signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) return finish(abortErr());
     try {
       req = session.request(headers, { endStream: body == null });
     } catch (err) {
@@ -447,6 +454,7 @@ export async function streamTurn(pool, auth, params, callbacks = {}) {
       const backStartedAt = Date.now();
       const backPath = `${basePath}?gsessionid=${gsidQ}&VER=8&RID=rpc&SID=${sidQ}&AID=${state.lastAid}&CI=0&TYPE=xmlhttp&%24httpHeaders=${payload.encodedAuthHeaders}&t=${attempt}${payload.authuserQs}`;
       const { session, release } = await pool.acquire(effPaHost);
+      if (signal?.aborted) { release(); break; }
       let attemptBytes = 0;
       let gotEvent = false;
       let backErr = null;
