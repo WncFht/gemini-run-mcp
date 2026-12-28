@@ -782,6 +782,38 @@ export function parseBatchexecuteEntries(rawText) {
   return entries;
 }
 
+function decodeHnvqhbTurn(t) {
+  if (!Array.isArray(t)) return null;
+  const ids = Array.isArray(t[0]) ? t[0] : [];
+  const parent = Array.isArray(t[1]) ? t[1] : [];
+  const userPrompts = Array.isArray(t[2]?.[0]) ? t[2][0] : null;
+  const t3 = Array.isArray(t[3]) ? t[3] : [];
+  const cands = Array.isArray(t3[0]) ? t3[0] : [];
+  const cand = Array.isArray(cands[0]) && typeof cands[0][0] === 'string'
+    ? cands[0]
+    : (typeof cands[0] === 'string' ? cands : []);
+  const requestId = String(ids[1] || '');
+  const responseId = typeof cand[0] === 'string' ? cand[0] : '';
+  return {
+    conversationId: String(ids[0] || ''),
+    requestId,
+    responseId,
+    parentRequestId: String(parent[1] || ''),
+    isSystemContinuation: Array.isArray(userPrompts) && userPrompts.length === 0,
+    text: Array.isArray(cand[1]) && typeof cand[1][0] === 'string' ? cand[1][0] : '',
+    candStatus: Array.isArray(cand[8]) && typeof cand[8][0] === 'number' ? cand[8][0] : null,
+    completeFlag: t3[9] === true || t3[9] === 1,
+    modelAttributionName: typeof t3[21] === 'string' ? t3[21] : '',
+    modeCatNum: typeof t3[24] === 'number' ? t3[24] : null,
+    thinkingNum: typeof t3[25] === 'number' ? t3[25] : null,
+    slug: typeof t3[31] === 'string' ? t3[31] : '',
+    thoughtHeaders: typeof cand[37]?.[0]?.[0] === 'string'
+      ? cand[37][0][0].split('\n').map(s => s.trim()).filter(Boolean)
+      : [],
+    blockingCard: cand[12] ? detectBlockingCard(cand[12]) : null,
+  };
+}
+
 export function parseHnvqhbResponse(rawText, { targetReqId = '', targetRespId = '' } = {}) {
   const raw = String(rawText || '');
   if (/^\s*</.test(raw)) {
@@ -819,49 +851,43 @@ export function parseHnvqhbResponse(rawText, { targetReqId = '', targetRespId = 
     return { authExpired: true, turn: null, errorCode: 'login_redirect' };
   }
   if (!targetReqId && !targetRespId) return { authExpired: false, turn: null };
-  for (const t of rawTurns) {
-    if (!Array.isArray(t)) continue;
-    const ids = Array.isArray(t[0]) ? t[0] : [];
-    const conversationId = String(ids[0] || '');
-    const requestId = String(ids[1] || '');
-    const t3 = Array.isArray(t[3]) ? t[3] : [];
-    const cands = Array.isArray(t3[0]) ? t3[0] : [];
-    const cand = Array.isArray(cands[0]) && typeof cands[0][0] === 'string'
-      ? cands[0]
-      : (typeof cands[0] === 'string' ? cands : []);
-    const responseId = typeof cand[0] === 'string' ? cand[0] : '';
-    const matched = (targetRespId && responseId === targetRespId) || (targetReqId && requestId === targetReqId);
-    if (!matched) continue;
-    const text = Array.isArray(cand[1]) && typeof cand[1][0] === 'string' ? cand[1][0] : '';
-    const candStatus = Array.isArray(cand[8]) && typeof cand[8][0] === 'number' ? cand[8][0] : null;
-    const completeFlag = t3[9] === true || t3[9] === 1;
-    const modelAttributionName = typeof t3[21] === 'string' ? t3[21] : '';
-    const modeCatNum = typeof t3[24] === 'number' ? t3[24] : null;
-    const thinkingNum = typeof t3[25] === 'number' ? t3[25] : null;
-    const slug = typeof t3[31] === 'string' ? t3[31] : '';
-    const thoughtHeaders = typeof cand[37]?.[0]?.[0] === 'string'
-      ? cand[37][0][0].split('\n').map(s => s.trim()).filter(Boolean)
-      : [];
-    const blockingCard = cand[12] ? detectBlockingCard(cand[12]) : null;
-    return {
-      authExpired: false,
-      turn: {
-        conversationId,
-        requestId,
-        responseId,
-        text,
-        completeFlag,
-        candStatus,
-        thoughtHeaders,
-        blockingCard,
-        modelAttributionName,
-        modeCatNum,
-        thinkingNum,
-        slug,
-      },
-    };
+  // hNvQHb returns newest-first; reverse to chronological order to follow system continuation chains.
+  const turns = rawTurns.map(decodeHnvqhbTurn).filter(Boolean).reverse();
+  const root = turns.find(
+    t => (targetRespId && t.responseId === targetRespId) || (targetReqId && t.requestId === targetReqId),
+  );
+  if (!root) return { authExpired: false, turn: null };
+
+  let cur = root;
+  let lastNonEmptyText = cur.text;
+  const visited = new Set(cur.requestId ? [cur.requestId] : []);
+  for (;;) {
+    const next = cur.requestId && turns.find(
+      t => t.isSystemContinuation && t.parentRequestId === cur.requestId && t.requestId && !visited.has(t.requestId),
+    );
+    if (!next) break;
+    visited.add(next.requestId);
+    cur = next;
+    if (cur.text) lastNonEmptyText = cur.text;
   }
-  return { authExpired: false, turn: null };
+
+  return {
+    authExpired: false,
+    turn: {
+      conversationId: cur.conversationId,
+      requestId: cur.requestId,
+      responseId: cur.responseId,
+      text: cur.text || ((cur.completeFlag || cur.candStatus === 2) ? lastNonEmptyText : ''),
+      completeFlag: cur.completeFlag,
+      candStatus: cur.candStatus,
+      thoughtHeaders: cur.thoughtHeaders,
+      blockingCard: cur.blockingCard,
+      modelAttributionName: cur.modelAttributionName,
+      modeCatNum: cur.modeCatNum,
+      thinkingNum: cur.thinkingNum,
+      slug: cur.slug,
+    },
+  };
 }
 
 export function computeActualAttribution(requested = {}, actual = {}) {

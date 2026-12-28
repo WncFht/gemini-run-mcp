@@ -1,6 +1,6 @@
 {
   "name": "gemini-run-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Minimal, zero-dependency async and parallel MCP server for Gemini Web (single-account native HTTP/2).",
   "license": "MIT",
   "type": "module",

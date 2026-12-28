@@ -227,7 +227,12 @@ async function runPollLoop(state, auth, modelSpec, timeoutMs, controller, savePr
       if (!poll.done) return { status: 'timeout', errorCode: 'timeout', error: `Timed out after ${timeoutMs}ms while polling hNvQHb.`, fullText: getText() };
       if (poll.text) setText(poll.text);
       applyTurnFields(state, poll, curAuth.authuser);
-      return { status: poll.blockingCard ? 'needs_input' : 'completed', error: '', fullText: getText() };
+      if (poll.blockingCard) return { status: 'needs_input', error: '', fullText: getText() };
+      if (!getText().trim()) {
+        state.errorCode = 'empty_response';
+        return { status: 'failed', error: 'Gemini completed without returning any text.', fullText: '' };
+      }
+      return { status: 'completed', error: '', fullText: getText() };
     } catch (err) {
       if (controller.signal.aborted) return { status: 'cancelled', error: 'Cancelled by user.', fullText: getText() };
       if (err instanceof AuthExpiredError) {
@@ -302,9 +307,13 @@ function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeou
               result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
             } else if (res.phase === 'FAILED') result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
             else if (res.phase === 'STOPPED') result = { status: 'cancelled', error: 'Gemini reported phase STOPPED.', fullText: latestText };
-            else if (!res.sawTerminal && !latestText.trim()) {
-              state.errorCode = 'incomplete_stream';
-              result = { status: 'failed', error: 'WebChannel stream ended before completion without output.', fullText: latestText };
+            else if (!latestText.trim()) {
+              state.errorCode = res.sawTerminal ? 'empty_response' : 'incomplete_stream';
+              result = {
+                status: 'failed',
+                error: res.sawTerminal ? 'Gemini completed without returning any text.' : 'WebChannel stream ended before completion without output.',
+                fullText: '',
+              };
             } else result = { status: 'completed', error: '', fullText: latestText };
             break;
           } catch (err) {

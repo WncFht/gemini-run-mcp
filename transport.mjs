@@ -604,6 +604,7 @@ export async function pollHnvqhbUntilDone(
     requestId = '',
     responseId = '',
     deadlineMs,
+    emptyGraceMs = 45_000,
     signal,
     origin = PROTO.origin,
     requestedSpec = {},
@@ -612,6 +613,7 @@ export async function pollHnvqhbUntilDone(
 ) {
   let limit = 3;
   let backoff = 2000;
+  let emptyTerminalSince = null;
 
   while (!signal?.aborted) {
     const rem = deadlineMs - Date.now();
@@ -645,23 +647,32 @@ export async function pollHnvqhbUntilDone(
       limit = 15;
     } else {
       const t = parsed.turn;
+      const isTerminal = t.completeFlag || t.candStatus === 2;
+      const hasText = Boolean(t.text.trim());
       onProgress?.({
-        phase: t.completeFlag || t.candStatus === 2 ? 'COMPLETED' : 'POLLING',
+        phase: isTerminal && hasText ? 'COMPLETED' : 'POLLING',
         thoughtHeaders: t.thoughtHeaders,
         textPreview: t.text.slice(-240),
         outputChars: t.text.length,
       });
-      if (t.completeFlag || t.candStatus === 2 || t.blockingCard) {
-        return {
-          done: true,
-          conversationId: t.conversationId || conversationId,
-          requestId: t.requestId || requestId,
-          responseId: t.responseId || responseId,
-          text: t.text,
-          thoughtHeaders: t.thoughtHeaders,
-          blockingCard: t.blockingCard,
-          actual: computeActualAttribution(requestedSpec, t),
-        };
+      const finish = emptyResponse => ({
+        done: true,
+        emptyResponse,
+        conversationId: t.conversationId || conversationId,
+        requestId: t.requestId || requestId,
+        responseId: t.responseId || responseId,
+        text: t.text,
+        thoughtHeaders: t.thoughtHeaders,
+        blockingCard: t.blockingCard,
+        actual: computeActualAttribution(requestedSpec, t),
+      });
+      if (t.blockingCard || (isTerminal && hasText)) return finish(false);
+      if (isTerminal) {
+        // Remy may emit a system auto-continuation child turn shortly after an empty parent completes.
+        if (emptyTerminalSince === null) emptyTerminalSince = Date.now();
+        if (Date.now() - emptyTerminalSince >= emptyGraceMs) return finish(true);
+      } else {
+        emptyTerminalSince = null;
       }
     }
     const wait = Math.min(backoff, Math.max(0, deadlineMs - Date.now()));

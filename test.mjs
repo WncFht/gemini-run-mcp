@@ -141,6 +141,9 @@ function makeHnvqhbTurn({
   conversationId = 'c_1234567890abcdef',
   requestId = 'r_1111',
   responseId = 'rc_1111',
+  parentRequestId = '',
+  parentResponseId = '',
+  userPrompts = ['user prompt'],
   text = 'ok',
   completeFlag = true,
   candStatus = 2,
@@ -166,6 +169,8 @@ function makeHnvqhbTurn({
   t3[31] = slug;
   const turn = [];
   turn[0] = [conversationId, requestId];
+  turn[1] = parentRequestId ? [conversationId, parentRequestId, parentResponseId] : null;
+  turn[2] = [userPrompts];
   turn[3] = t3;
   return turn;
 }
@@ -474,6 +479,19 @@ test('protocol: parseHnvqhbResponse auth expiry, no false positive on ServiceLog
     makeHnvqhbTurn({ requestId: 'r_card', completeFlag: false, candStatus: 1, blockingCard: { 154: [null, 'Delete', 'Irreversible'] } }),
   ]]);
   assert.equal(parseHnvqhbResponse(cardResp, { targetReqId: 'r_card' }).turn.blockingCard.kind, 'action_card');
+
+  // System auto-continuation chain (newest-first on wire): r_user(empty) -> r_sys1(empty) -> r_sys2(final),
+  // while NEVER advancing into a subsequent real user turn (r_next_user).
+  const chainResp = makeBatchexecute('hNvQHb', [[
+    makeHnvqhbTurn({ requestId: 'r_next_user', responseId: 'rc_next_user', parentRequestId: 'r_sys2', userPrompts: ['follow up'], text: 'other-user-answer' }),
+    makeHnvqhbTurn({ requestId: 'r_sys2', responseId: 'rc_sys2', parentRequestId: 'r_sys1', userPrompts: [], text: 'final-synthesis' }),
+    makeHnvqhbTurn({ requestId: 'r_sys1', responseId: 'rc_sys1', parentRequestId: 'r_user', userPrompts: [], text: '' }),
+    makeHnvqhbTurn({ requestId: 'r_user', responseId: 'rc_user', text: '' }),
+  ]]);
+  const chained = parseHnvqhbResponse(chainResp, { targetReqId: 'r_user' }).turn;
+  assert.equal(chained.requestId, 'r_sys2');
+  assert.equal(chained.responseId, 'rc_sys2');
+  assert.equal(chained.text, 'final-synthesis');
 });
 
 // =============================================================================
@@ -1074,6 +1092,58 @@ test('transport: pollHnvqhbUntilDone retries 503, handles auth expiry, expands l
       () => pollHnvqhbUntilDone(auth, { conversationId: 'c_1', requestId: 'r_1', deadlineMs: Date.now() + 5000, origin }),
       AuthExpiredError,
     );
+
+    // Empty terminal parent waits through emptyGraceMs for a delayed system continuation child,
+    // and flags emptyResponse=true if no text ever arrives.
+    let graceCalls = 0;
+    mode = 'grace-recover';
+    srv.removeAllListeners('request');
+    srv.on('request', (req, res) => {
+      req.resume();
+      req.on('end', () => {
+        graceCalls++;
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        if (mode === 'grace-recover') {
+          if (graceCalls === 1) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ requestId: 'r_p', responseId: 'rc_p', text: '', completeFlag: true, candStatus: 2 }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ requestId: 'r_sys', responseId: 'rc_sys', parentRequestId: 'r_p', userPrompts: [], text: 'recovered-from-system-turn', completeFlag: true, candStatus: 2 }),
+              makeHnvqhbTurn({ requestId: 'r_p', responseId: 'rc_p', text: '', completeFlag: true, candStatus: 2 }),
+            ]]));
+          }
+        } else {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ requestId: 'r_empty', responseId: 'rc_empty', text: '', completeFlag: true, candStatus: 2 }),
+          ]]));
+        }
+      });
+    });
+    const recovered = await pollHnvqhbUntilDone(auth, {
+      conversationId: 'c_grace',
+      requestId: 'r_p',
+      deadlineMs: Date.now() + 10_000,
+      emptyGraceMs: 5000,
+      origin,
+    });
+    assert.equal(recovered.done, true);
+    assert.equal(recovered.emptyResponse, false);
+    assert.equal(recovered.requestId, 'r_sys');
+    assert.equal(recovered.text, 'recovered-from-system-turn');
+
+    mode = 'grace-empty';
+    const emptyDone = await pollHnvqhbUntilDone(auth, {
+      conversationId: 'c_empty',
+      requestId: 'r_empty',
+      deadlineMs: Date.now() + 10_000,
+      emptyGraceMs: 50,
+      origin,
+    });
+    assert.equal(emptyDone.done, true);
+    assert.equal(emptyDone.emptyResponse, true);
+    assert.equal(emptyDone.text, '');
   } finally {
     await closeServer(srv);
   }
