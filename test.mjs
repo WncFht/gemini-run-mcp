@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -483,10 +483,10 @@ test('protocol: parseHnvqhbResponse auth expiry, no false positive on ServiceLog
 test('auth: anonymous /agent HTTP 200 + 1-model otAQ7b is marked expired; valid session is ok', async () => {
   let mode = 'anon';
   const srv = http.createServer((req, res) => {
-    if (req.url.startsWith('/agent')) {
+    if (req.url.startsWith('/agent') || /^\/u\/\d+\/agent/.test(req.url)) {
       const wiz = mode === 'anon'
         ? { cfb2h: 'boq_test', FdrFJe: '123', QrtxK: '0' }
-        : { cfb2h: 'boq_test', FdrFJe: '123', SNlM0e: 'at-token', oPEP7c: 'u@example.com', S06Grb: '42', QrtxK: '0' };
+        : { cfb2h: 'boq_test', FdrFJe: '123', SNlM0e: 'at-token', oPEP7c: 'u@example.com', S06Grb: '42', QrtxK: 0 };
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end(`<html lang="en-US"><script>window.WIZ_global_data = ${JSON.stringify(wiz)};</script></html>`);
     } else if (req.url.includes('/graphql/xsrfToken')) {
@@ -509,9 +509,10 @@ test('auth: anonymous /agent HTTP 200 + 1-model otAQ7b is marked expired; valid 
     assert.equal(anon.models.length, 0);
 
     mode = 'ok';
-    const valid = await bootstrapFromAgent('__Secure-1PSID=real', { origin });
+    const valid = await bootstrapFromAgent('__Secure-1PSID=real', { authuser: '3', origin });
     assert.equal(valid.authStatus, 'ok');
     assert.equal(valid.email, 'u@example.com');
+    assert.equal(valid.authuser, '0');
     assert.equal(valid.models.length, 1);
     assert.equal(valid.models[0].modeCategory, 'MODE_CATEGORY_AUTO');
   } finally {
@@ -589,6 +590,36 @@ test('auth: refreshAuthSingleflight double-check reuse, 10s cooldown, acquireFil
   for (const bad of ['../evil', 'a/b', 'a\\b', '..']) {
     const code = await runAuthCli(['import', '--from-agx', bad], { dataDir: dir });
     assert.equal(code, 1, `should reject ${bad}`);
+  }
+
+  // --authuser validation and unknown flag rejection across login/refresh/import.
+  const errs = [];
+  const origErr = console.error;
+  console.error = (...args) => errs.push(args.join(' '));
+  try {
+    const badCalls = [
+      ['login', '--authuser', 'abc'],
+      ['login', '--authuser', '-1'],
+      ['login', '--authuser'],
+      ['login', '--unknown'],
+      ['refresh', '--authuser', '1.5'],
+      ['refresh', '--unknown'],
+      ['import', '--cookie', '/tmp/none', '--authuser', 'abc'],
+      ['import', '--cookie', '/tmp/none', '--authuser='],
+      ['import', '--cookie', '/tmp/none', '--bogus'],
+      ['import', '--authuser', '2'],
+    ];
+    for (const args of badCalls) {
+      errs.length = 0;
+      const code = await runAuthCli(args, { dataDir: dir });
+      assert.equal(code, 1, `should reject ${args.join(' ')}`);
+      assert.match(errs.join('\n'), /Usage:/, `should print usage for ${args.join(' ')}`);
+    }
+    errs.length = 0;
+    assert.equal(await runAuthCli(['refresh', '--authuser', '2'], { dataDir: dir }), 1);
+    assert.match(errs.join('\n'), /No CDP profile/);
+  } finally {
+    console.error = origErr;
   }
 });
 
@@ -865,6 +896,14 @@ server.on('stream', (stream, hdrs) => {
         ]));
         return;
       }
+      if (scenario === 'empty-failed' || scenario === 'empty-stopped') {
+        const phase = scenario === 'empty-failed' ? 'FAILED' : 'STOPPED';
+        stream.respond({ ':status': 200 });
+        stream.end(frame([
+          ev(1, { data: { generate: { conversationId: 'c_term', requestId: 'r_term', phase } } }),
+        ]));
+        return;
+      }
       if (scenario === 'hang-cancel' || scenario === 'hang-shutdown') {
         stream.respond({ ':status': 200 });
         stream.write(frame([ev(1, { data: { generate: { conversationId: 'c_h', requestId: 'r_h', phase: 'STREAMING' } } })]));
@@ -953,6 +992,15 @@ try {
   const rCan = await pCan;
   assert.equal(rCan.aborted, true);
   assert.equal(stats.terminates, 1);
+
+  // 7) Explicit FAILED / STOPPED with empty text must NOT trigger needsHnvqhb.
+  for (const [sc, phase] of [['empty-failed', 'FAILED'], ['empty-stopped', 'STOPPED']]) {
+    scenario = sc; stats = {};
+    const res = await streamTurn(pool, auth, { prompt: 'hi', modelSpec });
+    assert.equal(res.phase, phase);
+    assert.equal(res.text, '');
+    assert.equal(res.needsHnvqhb, false);
+  }
 } finally {
   pool.closeAll({ force: true });
   server.close();
@@ -1249,6 +1297,38 @@ test('store.recover(state, expectedRunId) does not overwrite a newer runId', () 
   assert.equal(unchanged.status, 'running');
 });
 
+test('store: allocateOutputBudgets water-filling and inline multibyte truncation', () => {
+  const budgets = store.allocateOutputBudgets([
+    { runId: 'run_s', finishedAt: 1, totalChars: 10 },
+    { runId: 'run_m', finishedAt: 1, totalChars: 60 },
+    { runId: 'run_l', finishedAt: 1, totalChars: 200 },
+    { runId: 'run_open', finishedAt: null, totalChars: 5 },
+  ], 80, 120);
+  assert.equal(budgets.get('run_s'), 40);
+  assert.equal(budgets.get('run_m'), 55);
+  assert.equal(budgets.get('run_l'), 55);
+  assert.equal(budgets.has('run_open'), false);
+
+  const mbText = '你'.repeat(20) + '🦊'.repeat(20) + '界'.repeat(20);
+  const mbPath = join(tmp, 'mb.md');
+  writeFileSync(mbPath, mbText, 'utf8');
+  assert.deepEqual(store.inline({ totalChars: mbText.length, outputPath: mbPath }, mbText.length), { output: mbText, truncated: false });
+  assert.deepEqual(store.inline({ totalChars: mbText.length, outputPath: mbPath }, 0), { output: '', truncated: true });
+  const cut = store.inline({ totalChars: mbText.length, outputPath: mbPath }, 15);
+  assert.equal(cut.truncated, true);
+  assert.ok(cut.output.includes('\n…\n'));
+  assert.ok(cut.output.length <= 15);
+  assert.ok(!cut.output.includes('\uFFFD'));
+
+  const emojiText = '🦊'.repeat(30);
+  const emojiPath = join(tmp, 'emoji.md');
+  writeFileSync(emojiPath, emojiText, 'utf8');
+  const emojiCut = store.inline({ totalChars: emojiText.length, outputPath: emojiPath }, 9);
+  assert.equal(emojiCut.truncated, true);
+  assert.equal(emojiCut.output, '🦊\n…\n🦊');
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(emojiCut.output));
+});
+
 test('server integration: MCP stdio, aliases, full-slot hNvQHb takeover, cancel (local + cross-window), parent coord inheritance, SIGTERM', async () => {
   const data = mkdtempSync(join(tmp, 'srv-data-'));
   const cfgPath = join(tmp, 'srv-config.json');
@@ -1487,6 +1567,7 @@ test('server integration: MCP stdio, aliases, full-slot hNvQHb takeover, cancel 
     const cCross = await a.call('gemini_cancel', { sessionIds: [h2.sessionId] });
     assert.equal(cCross.items[0].status, 'cancelled');
     assert.ok(cCross.items[0].note);
+    assert.equal(cloud.terminates.length, 2);
 
     const cAlready = await a.call('gemini_cancel', { sessionIds: [h1.sessionId] });
     assert.equal(cAlready.items[0].status, 'already-terminal');

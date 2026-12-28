@@ -1,6 +1,6 @@
 ---
 name: gemini-run-mcp
-description: 通过 gemini_run / gemini_wait / gemini_cancel 异步并发委派 Gemini Web 任务（深度推理、多文件审查、多模态读图/PDF、独立 Ultra Carbon 配额），配合 gemini-run-wait 实现 0 Token 等待收割。
+description: 通过 gemini_run / gemini_wait / gemini_cancel 异步并发委派 Gemini Web 任务（深度推理、多文件审查、多模态读图/PDF、独立 Gemini 配额），配合 gemini-run-wait 实现 0 Token 等待收割。
 ---
 
 # gemini-run-mcp 使用指南

@@ -200,7 +200,8 @@ export async function bootstrapFromAgent(
   const serverToken = String(wiz.PI9WOb || '');
   const email = String(wiz.oPEP7c || '');
   const gaiaId = String(wiz.S06Grb || '');
-  const resolvedAuthuser = String(wiz.QrtxK || authuser || '0').trim() || '0';
+  const resolvedAuthuser =
+    (wiz.QrtxK !== undefined && wiz.QrtxK !== null && wiz.QrtxK !== '' ? String(wiz.QrtxK) : String(authuser || '0')).trim() || '0';
   const rpcPrefix = normalizeRpcPrefix(wiz.eptZe || wiz.Im6cmf || PROTO.rpcPrefix);
   const langMatch = /<html[^>]*\blang=["']([A-Za-z0-9_-]{2,16})["']/i.exec(html);
   const locale = String(wiz.TuX5cc || langMatch?.[1] || 'en-US').trim();
@@ -433,7 +434,7 @@ async function killProcessGroup(proc) {
 
 export async function harvestCdpCookies(
   profileDir,
-  { headless = true, browser = '', authuser = '0', timeoutMs = 35000 } = {},
+  { headless = true, browser = '', authuser = '0', timeoutMs = 35000, onAuthuser } = {},
 ) {
   const binary = findChromiumBinary(browser);
   mkdirSync(profileDir, { recursive: true, mode: 0o700 });
@@ -486,14 +487,25 @@ export async function harvestCdpCookies(
     cdp = new CdpClient(wsUrl, port);
     while (Date.now() < deadline) {
       if (proc.exitCode !== null) throw new Error('Browser window closed during CDP login.');
-      const pageState = (await cdp.call('Runtime.evaluate', {
-        expression: '({ host: location.hostname, ready: document.readyState, loggedIn: Boolean(window.WIZ_global_data && window.WIZ_global_data.SNlM0e) })',
-        returnByValue: true,
-      })).result?.value;
+      let pageState;
+      try {
+        pageState = (await cdp.call('Runtime.evaluate', {
+          expression: '(() => { const q = window.WIZ_global_data && window.WIZ_global_data.QrtxK; const m = /^\\/u\\/(\\d+)(?:\\/|$)/.exec(location.pathname); const au = q !== undefined && q !== null && q !== "" ? String(q) : (m ? m[1] : ""); return { host: location.hostname, ready: document.readyState, loggedIn: Boolean(window.WIZ_global_data && window.WIZ_global_data.SNlM0e), authuser: au }; })()',
+          returnByValue: true,
+        })).result?.value;
+      } catch (err) {
+        const msg = String(err?.message || err);
+        const transient = /context was destroyed|Cannot find .*context|navigated or closed|Frame (?:has been|was) detached|Target closed|CDP timeout: Runtime\.evaluate/i.test(msg);
+        if (!transient || proc.exitCode !== null || Date.now() >= deadline) throw err;
+        await sleep(headless ? 250 : 500);
+        continue;
+      }
       if (pageState?.host === 'gemini.google.com' && pageState?.ready === 'complete' && pageState?.loggedIn) {
         const res = await cdp.call('Network.getCookies', { urls: CDP_COOKIE_URLS });
         const jar = filterGoogleCookies(res.cookies);
         if (CORE_COOKIE_KEYS.every(k => jar[k])) {
+          const detectedAuthuser = isValidAuthuser(String(pageState.authuser ?? '')) ? String(pageState.authuser) : '';
+          if (detectedAuthuser) onAuthuser?.(detectedAuthuser);
           if (headless) {
             await sleep(600);
             const res2 = await cdp.call('Network.getCookies', { urls: CDP_COOKIE_URLS }).catch(() => null);
@@ -569,6 +581,25 @@ export async function refreshAuthSingleflight(
   }
 }
 
+const AUTH_LOGIN_USAGE = 'Usage: gemini-run-mcp auth login [--authuser <n>]';
+const AUTH_REFRESH_USAGE = 'Usage: gemini-run-mcp auth refresh [--authuser <n>]';
+const AUTH_IMPORT_USAGE = 'Usage: gemini-run-mcp auth import --cookie <path|-> | --from-agx [account] [--authuser <n>]';
+
+function isValidAuthuser(v) {
+  return typeof v === 'string' && /^\d+$/.test(v);
+}
+
+function parseAuthuserFlag(args, i, usage) {
+  const arg = args[i];
+  const hasEq = arg.startsWith('--authuser=');
+  const val = hasEq ? arg.slice('--authuser='.length) : args[i + 1];
+  if (!isValidAuthuser(val)) {
+    console.error(`Invalid --authuser value: ${val ?? '(missing)'}\n${usage}`);
+    return { ok: false };
+  }
+  return { ok: true, value: val, nextIndex: hasEq ? i : i + 1 };
+}
+
 export async function runAuthCli(argv, config = {}) {
   const [sub = 'status', ...rest] = argv;
   const dataDir = config.dataDir;
@@ -590,18 +621,36 @@ export async function runAuthCli(argv, config = {}) {
   }
   if (sub === 'login' || sub === 'refresh') {
     const headless = sub === 'refresh';
+    const usage = headless ? AUTH_REFRESH_USAGE : AUTH_LOGIN_USAGE;
+    let explicitAuthuser = null;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--authuser' || arg.startsWith('--authuser=')) {
+        const parsed = parseAuthuserFlag(rest, i, usage);
+        if (!parsed.ok) return 1;
+        explicitAuthuser = parsed.value;
+        i = parsed.nextIndex;
+      } else {
+        console.error(`Unknown argument: ${arg}\n${usage}`);
+        return 1;
+      }
+    }
     if (headless && !hasCdpProfile(p.profileDir)) {
       console.error('No CDP profile found. Run `gemini-run-mcp auth login` first.');
       return 1;
     }
     const prev = readAuth(dataDir);
+    const initialAuthuser = explicitAuthuser ?? (prev?.authuser || '0');
+    let detectedAuthuser = '';
     const cookie = await harvestCdpCookies(p.profileDir, {
       headless,
       browser: config.browser || '',
-      authuser: prev?.authuser || '0',
+      authuser: initialAuthuser,
       timeoutMs: headless ? 35000 : 180000,
+      onAuthuser: !headless && explicitAuthuser === null ? au => { detectedAuthuser = au; } : undefined,
     });
-    const next = await bootstrapFromAgent(cookie, { authuser: prev?.authuser || '0' });
+    const resolvedAuthuser = explicitAuthuser ?? (detectedAuthuser || prev?.authuser || '0');
+    const next = await bootstrapFromAgent(cookie, { authuser: resolvedAuthuser });
     if (next.authStatus !== 'ok') {
       if (headless && prev) writeAuth(dataDir, { ...prev, authStatus: 'expired' });
       console.error('Bootstrap failed: session is not logged in (missing SNlM0e/email/XSRF).');
@@ -613,9 +662,16 @@ export async function runAuthCli(argv, config = {}) {
   }
   if (sub === 'import') {
     let cookiePath = '';
+    let explicitAuthuser = null;
     for (let i = 0; i < rest.length; i++) {
-      if (rest[i] === '--cookie' && rest[i + 1]) cookiePath = rest[++i];
-      else if (rest[i] === '--from-agx') {
+      const arg = rest[i];
+      if (arg === '--cookie') {
+        if (!rest[i + 1]) {
+          console.error(`Missing value for --cookie\n${AUTH_IMPORT_USAGE}`);
+          return 1;
+        }
+        cookiePath = rest[++i];
+      } else if (arg === '--from-agx') {
         const nextArg = rest[i + 1] && !rest[i + 1].startsWith('-') ? rest[++i] : '';
         if (nextArg && (nextArg.includes('/') || nextArg.includes('\\') || nextArg.includes('..') || nextArg.includes('\0'))) {
           console.error(`Invalid --from-agx account name: ${nextArg}`);
@@ -624,14 +680,23 @@ export async function runAuthCli(argv, config = {}) {
         cookiePath = nextArg
           ? join(homedir(), '.config', 'agx', 'accounts', nextArg, 'cookie.txt')
           : join(homedir(), '.config', 'agx', 'cookie.txt');
+      } else if (arg === '--authuser' || arg.startsWith('--authuser=')) {
+        const parsed = parseAuthuserFlag(rest, i, AUTH_IMPORT_USAGE);
+        if (!parsed.ok) return 1;
+        explicitAuthuser = parsed.value;
+        i = parsed.nextIndex;
+      } else {
+        console.error(`Unknown argument: ${arg}\n${AUTH_IMPORT_USAGE}`);
+        return 1;
       }
     }
     if (!cookiePath) {
-      console.error('Usage: gemini-run-mcp auth import --cookie <path|-> | --from-agx [account]');
+      console.error(AUTH_IMPORT_USAGE);
       return 1;
     }
+    const authuser = explicitAuthuser ?? '0';
     const rawCookie = cookiePath === '-' ? readFileSync(0, 'utf8') : readFileSync(resolve(cookiePath), 'utf8');
-    const next = await bootstrapFromAgent(rawCookie);
+    const next = await bootstrapFromAgent(rawCookie, { authuser });
     if (next.authStatus !== 'ok') {
       console.error('Imported cookie failed bootstrap liveness check (SNlM0e + email/gaiaId + xsrfValid).');
       return 1;

@@ -5,7 +5,7 @@
 ## 特性
 
 - **默认非阻塞并行**：`gemini_run` 默认 `waitMs: 0` 立即返回 `sessionId`（`g_...`）、`runId`（`run_...`）与全局并发水位 `slots`；短任务也可显式传 `waitMs > 0` 单次拿结果。
-- **零抄写上下文投喂**：原生支持 `cwd`、`files[]` 与 `gitDiff`（`"working"` / `"staged"` / `{ mode: "ref", ref }`）。二进制与超阈值文本自动走 Scotty 并行上传（进程内 6 小时去重缓存），小文本直接内联进 prompt。
+- **零抄写上下文投喂**：原生支持 `cwd`、`files[]` 与 `gitDiff`（`"working"` / `"staged"` / git ref 字符串 / `{ mode: "ref", ref }`）。二进制与超阈值文本自动走 Scotty 并行上传（进程内 6 小时去重缓存），小文本直接内联进 prompt。
 - **按轮次精确收取**：`gemini_wait` 同时支持 `sessionIds` 与精确轮次 `targets: [{ sessionId, runId }]`，即使会话已续接新轮次仍可从 `outputs/<runId>.json` 取回历史轮次与 `outputPath`；也支持在 `gemini_run` 中直接传入云端 `c_...` 绑定续聊。
 - **`ownerPid` + `owner-dead` 无死锁崩溃接管**：`server.mjs` 收到 `SIGTERM` / `SIGINT` / stdin EOF 时，未过 `ROUTED` 同步落盘 `failed`，已过 `ROUTED` 则保留云端坐标与 `status: "running"` 并清空 `ownerPid`（绝不发 `TYPE=terminate`）；`gemini-run-wait` 检测到 `owner-dead` 立刻以 `exit 0` 唤醒宿主，新 `server.mjs` 在 `gemini_wait` 中不抢 `slotLock` 直接后台拉起 `hNvQHb` 异步接管。
 - **单账号无感续期与透明降级**：支持原生 WebSocket CDP 登录与无头单飞续期（`auth.refresh.lock` + 10 秒冷却），终态结果强制附带 `actual: { model, thinkingLevel, modeCategory, slug, downgraded }` 与 `webUrl`。
@@ -32,16 +32,18 @@ cp config.example.json config.json
 ```bash
 # 方式一：打开浏览器完成 Google 登录并保存 CDP Profile（推荐，支持后续无感续期）
 node ./server.mjs auth login
+# 多账号时可指定 --authuser <n>（例如 /u/1/）
+node ./server.mjs auth login --authuser 1
 
-# 方式二：一次性导入现成 Cookie 文件或从本机 agx 账号迁移
+# 方式二：一次性导入现成 Cookie 文件或从本机 agx 账号迁移（同样支持 --authuser <n>）
 node ./server.mjs auth import --from-agx [account]
 # 或
-node ./server.mjs auth import --cookie /path/to/cookie.txt
+node ./server.mjs auth import --cookie /path/to/cookie.txt --authuser 0
 
 # 查看登录状态与实时可用模型
 node ./server.mjs auth status
 
-# 手动无头刷新 Cookie 与 Bootstrap（依赖已保存的 CDP Profile）
+# 手动无头刷新 Cookie 与 Bootstrap（依赖已保存的 CDP Profile，支持 --authuser <n>）
 node ./server.mjs auth refresh
 ```
 
@@ -69,7 +71,7 @@ node ./server.mjs auth refresh
 
 | 工具 | 作用 | 常用参数 |
 | --- | --- | --- |
-| `gemini_run` | 启动新任务或续接已有会话（默认非阻塞立即返回） | `prompt`（必填）、`cwd`、`files`、`gitDiff`、`model`（`carbon\|neon\|helium\|auto` 或 16 位 `modeId`）、`reasoningEffort`（`low\|medium\|high\|auto`）、`sessionId`（`g_...` 或云端 `c_...`）、`label`、`waitMs`（默认 `0`）、`timeoutMs` |
+| `gemini_run` | 启动新任务或续接已有会话（默认非阻塞立即返回） | `prompt`（必填）、`cwd`、`files`、`gitDiff`（`"working"` / `"staged"` / git ref 字符串 / `{ mode: "ref", ref }`）、`model`（`carbon\|neon\|helium\|auto`、display name 或 16 位 `modeId`）、`reasoningEffort`（`low\|medium\|high\|auto`）、`sessionId`（`g_...` 或云端 `c_...`）、`label`、`waitMs`（默认 `0`）、`timeoutMs` |
 | `gemini_wait` | 查状态、批量等待、接管 `owner-dead` 与收取结果 | `targets`（`[{ sessionId, runId }]`，与 `sessionIds`/`recent` 互斥）、`sessionIds`、`mode`（`"any"` \| `"all"`，默认 `"any"`）、`waitMs`（默认 `120000`，`0` 为瞬时轮询）、`includeOutput`（默认 `true`）、`recent`（`0..20`） |
 | `gemini_cancel` | 中止指定会话当前轮次并确认退出释放槽位 | `sessionIds`（必填非空数组） |
 

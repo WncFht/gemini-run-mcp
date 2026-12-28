@@ -573,6 +573,8 @@ export async function streamTurn(pool, auth, params, callbacks = {}) {
     !signal?.aborted &&
       !state.errors.length &&
       !state.blockingCard &&
+      state.phase !== 'FAILED' &&
+      state.phase !== 'STOPPED' &&
       state.conversationId &&
       (state.requestId || state.responseId) &&
       (!state.sawTerminal || !state.text.trim()),
