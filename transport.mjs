@@ -13,6 +13,7 @@ import {
   extractFrameSnapshot,
   formatErrorCode,
   parseHnvqhbResponse,
+  parseWebChannelHandshake,
 } from './protocol.mjs';
 
 export class AuthExpiredError extends Error {
@@ -330,14 +331,39 @@ function mergeUnique(target, items) {
   }
 }
 
-export async function streamTurn(pool, auth, params, callbacks = {}) {
+async function probeHnvqhb(auth, { conversationId, requestId = '', responseId = '', origin = PROTO.origin, timeoutMs = 20_000, signal }) {
+  const inner = JSON.stringify([conversationId, 10, null, 1, [0], [4], null, 1]);
+  const { res, rawText } = await batchexecutePost('hNvQHb', inner, auth, { origin, timeoutMs, signal });
+  if (res.status === 401 || res.status === 403) {
+    throw new AuthExpiredError(`hNvQHb HTTP ${res.status}`, { statusCode: res.status, routed: true });
+  }
+  if (res.status === 429 || res.status >= 500) return { retry: true, turn: null };
+  if (!res.ok) throw new Error(`hNvQHb HTTP ${res.status}`);
+  const parsed = parseHnvqhbResponse(rawText, { targetReqId: requestId, targetRespId: responseId });
+  if (parsed.authExpired) {
+    throw new AuthExpiredError(`hNvQHb auth expired (${parsed.errorCode || 'login_redirect'})`, {
+      statusCode: 401,
+      routed: true,
+    });
+  }
+  return { retry: false, turn: parsed.turn };
+}
+
+// Unified push + truth-reconcile turn engine:
+// - WebChannel submits the turn and delivers fast streaming updates.
+// - Once routed, non-destructive hNvQHb reconciliation runs at the server-negotiated heartbeat
+//   whenever the stream stops making observable progress, and seamlessly takes over if the
+//   stream drops, stalls behind cloud state, or completes empty (remy continuation chain).
+export async function executeTurn(pool, auth, params, callbacks = {}) {
   const {
-    prompt,
-    modelSpec,
+    prompt = '',
+    modelSpec = {},
     featureMode = 'remy',
     identifiers = {},
     attachments = [],
+    takeover = false,
     timeoutMs = 600_000,
+    heartbeatMs: overrideHeartbeatMs,
     signal,
     origin = PROTO.origin,
     paHost = auth?.paHost || PROTO.paHost,
@@ -346,103 +372,44 @@ export async function streamTurn(pool, auth, params, callbacks = {}) {
   } = params;
   const effOrigin = String(origin).replace(/\/+$/, '');
   const effPaHost = String(paHost).replace(/\/+$/, '');
-  const basePath = PROTO.gqlStreamPath;
-  const baseHeaders = {
-    origin: effOrigin,
-    referer: `${effOrigin}/`,
-    ...(auth?.cookie ? { cookie: auth.cookie } : {}),
-  };
-  const payload = buildWebChannelPayloads({
-    prompt, auth, modelSpec, featureMode, identifiers, attachments, locale, timezone, origin: effOrigin,
-  });
-  const baseRid = Math.floor(10000 + Math.random() * 80000);
   const deadline = Date.now() + timeoutMs;
 
-  const hsPath = `${basePath}?VER=8&RID=${baseRid}&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=${payload.encodedInitHeaders}&t=1${payload.authuserQs}`;
-  const hs = await h2Request(
-    pool,
-    effPaHost,
-    { ':method': 'POST', ':path': hsPath, ...baseHeaders, 'content-type': 'application/x-www-form-urlencoded' },
-    'count=0',
-    { timeoutMs: Math.min(20000, Math.max(1000, deadline - Date.now())), signal },
-  );
-  if (hs.status === 401 || hs.status === 403) {
-    throw new AuthExpiredError(`WebChannel handshake HTTP ${hs.status}`, { statusCode: hs.status });
-  }
-  const gsid = String(hs.headers['x-http-session-id'] || '').trim();
-  const sidMatch = /"c","([^"]+)"/.exec(hs.body);
-  const sid = sidMatch?.[1] || '';
-  if (!gsid || !sid) {
-    throw new Error(`WebChannel handshake failed (HTTP ${hs.status}): ${hs.body.slice(0, 240)}`);
-  }
-  const gsidQ = encodeURIComponent(gsid);
-  const sidQ = encodeURIComponent(sid);
-
   const state = {
-    phase: '',
+    phase: takeover ? 'POLLING' : '',
     conversationId: identifiers.conversationId || '',
-    requestId: '',
-    responseId: '',
+    requestId: takeover ? (identifiers.requestId || '') : '',
+    responseId: takeover ? (identifiers.responseId || '') : '',
     text: '',
     statusUpdates: [],
     thoughtHeaders: [],
     errors: [],
     blockingCard: null,
     actualRaw: { modelAttributionName: '', resolvedModeCategory: '', thinkingLevel: '' },
-    sawTerminal: false,
-    sawControlStop: false,
-    routedEmitted: false,
+    done: false,
+    emptyResponse: false,
+    timedOut: false,
+    routedEmitted: takeover,
     lastAid: 0,
     sentForward: false,
   };
-  let consecutiveEmptyEof = 0;
-  let backoffStep = 0;
-  let attempt = 0;
+
+  let clockMs = overrideHeartbeatMs ?? 30_000;
+  let lastProgressAt = Date.now();
+  let lastReconcileAt = 0;
+  let lastProgressKey = '';
+  let emptyTerminalSince = null;
   let authErr = null;
-  let timedOut = false;
-  let reconnectRequested = false;
 
-  const handleFrame = frame => {
-    if (typeof frame.aid === 'number' && frame.aid > state.lastAid) state.lastAid = frame.aid;
-    if (frame.kind === 'complete') state.sawTerminal = true;
-    else if (frame.kind === 'reconnect') reconnectRequested = true;
-    else if (frame.kind === 'stop' || frame.kind === 'close') state.sawControlStop = true;
-    if (frame.kind !== 'event') return;
-
-    const snap = extractFrameSnapshot(frame.event);
-    callbacks.onRawFrame?.(frame.event, snap);
-    if (snap.phase) state.phase = snap.phase;
-    if (snap.conversationId) state.conversationId = snap.conversationId;
-    if (snap.requestId) state.requestId = snap.requestId;
-    if (snap.responseId) state.responseId = snap.responseId;
-    if (snap.text) state.text = snap.text;
-    mergeUnique(state.statusUpdates, snap.statusUpdates);
-    mergeUnique(state.thoughtHeaders, snap.thoughtHeaders);
-    if (snap.modelAttributionName) state.actualRaw.modelAttributionName = snap.modelAttributionName;
-    if (snap.resolvedModeCategory) state.actualRaw.resolvedModeCategory = snap.resolvedModeCategory;
-    if (snap.thinkingLevel) state.actualRaw.thinkingLevel = snap.thinkingLevel;
-    if (snap.blockingCard) state.blockingCard = snap.blockingCard;
-    if (snap.errors.length) {
-      state.errors.push(...snap.errors);
-      for (const e of snap.errors) {
-        const code = formatErrorCode(e);
-        if (AUTH_ERROR_CODES.has(code)) {
-          authErr = new AuthExpiredError(`WebChannel error code=${code}: ${e.message || ''}`, {
-            statusCode: 401,
-            routed: state.routedEmitted,
-            coords: { conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId },
-          });
-        }
-      }
-      state.sawTerminal = true;
+  const emitProgress = () => {
+    const key = `${state.phase}|${state.text.length}|${state.thoughtHeaders.length}|${state.statusUpdates.length}|${state.requestId}|${state.responseId}`;
+    if (key !== lastProgressKey) {
+      lastProgressKey = key;
+      lastProgressAt = Date.now();
     }
-    if (!authErr && !state.routedEmitted && state.conversationId && state.requestId) {
-      state.routedEmitted = true;
-      callbacks.onRouted?.({ conversationId: state.conversationId, requestId: state.requestId });
-    }
-    if (PROTO.terminalPhases.has(snap.phase)) state.sawTerminal = true;
     callbacks.onProgress?.({
       phase: state.phase,
+      requestId: state.requestId,
+      responseId: state.responseId,
       statusUpdates: [...state.statusUpdates],
       thoughtHeaders: [...state.thoughtHeaders],
       textPreview: state.text.slice(-240),
@@ -450,140 +417,361 @@ export async function streamTurn(pool, auth, params, callbacks = {}) {
     });
   };
 
-  try {
-    while (!state.sawTerminal && !state.sawControlStop && !authErr && !signal?.aborted) {
-      const rem = deadline - Date.now();
-      if (rem <= 0) { timedOut = true; break; }
-      attempt++;
-      reconnectRequested = false;
-      const backStartedAt = Date.now();
-      const backPath = `${basePath}?gsessionid=${gsidQ}&VER=8&RID=rpc&SID=${sidQ}&AID=${state.lastAid}&CI=0&TYPE=xmlhttp&%24httpHeaders=${payload.encodedAuthHeaders}&t=${attempt}${payload.authuserQs}`;
-      const { session, release } = await pool.acquire(effPaHost);
-      if (signal?.aborted) { release(); break; }
-      let attemptBytes = 0;
-      let gotEvent = false;
-      let backErr = null;
-      let backStatus = 0;
-      let timer = null;
-      let req = null;
-      const parser = createWebChannelFrameParser();
-      const abortBack = () => {
-        try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ }
-      };
-      const onAbort = () => abortBack();
-      signal?.addEventListener('abort', onAbort, { once: true });
-      timer = setTimeout(abortBack, rem);
+  // Apply authoritative cloud turn snapshot; returns { retry, ahead }.
+  const reconcileOnce = async probeSignal => {
+    const rem = deadline - Date.now();
+    if (rem <= 0 && !takeover) return { retry: false, ahead: false };
+    const { retry, turn } = await probeHnvqhb(auth, {
+      conversationId: state.conversationId,
+      requestId: state.requestId,
+      responseId: state.responseId,
+      origin: effOrigin,
+      timeoutMs: Math.min(20_000, Math.max(1000, rem > 0 ? rem : 20_000)),
+      signal: probeSignal,
+    });
+    if (retry || !turn || state.done || signal?.aborted) return { retry, ahead: false };
 
-      let fwdPromise = null;
-      try {
-        req = session.request({ ':method': 'GET', ':path': backPath, ...baseHeaders });
-        await new Promise(resolve => {
-          req.on('response', hdrs => {
-            backStatus = Number(hdrs[':status'] || 0);
-            if (backStatus === 401 || backStatus === 403) {
-              authErr = new AuthExpiredError(`WebChannel backchannel HTTP ${backStatus}`, {
-                statusCode: backStatus,
-                routed: state.routedEmitted,
-                coords: { conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId },
-              });
-              abortBack();
-              return;
-            }
-            if (backStatus !== 200) {
-              backErr = new Error(`WebChannel backchannel HTTP ${backStatus}`);
-              abortBack();
-              return;
-            }
-            if (!state.sentForward) {
-              state.sentForward = true;
-              const fwdPath = `${basePath}?gsessionid=${gsidQ}&VER=8&SID=${sidQ}&RID=${baseRid + 1}&AID=${state.lastAid}&%24httpHeaders=${payload.encodedAuthHeaders}&t=1${payload.authuserQs}`;
-              fwdPromise = h2Request(
-                pool,
-                effPaHost,
-                { ':method': 'POST', ':path': fwdPath, ...baseHeaders, 'content-type': 'application/x-www-form-urlencoded' },
-                payload.forwardBody,
-                { timeoutMs: Math.min(20000, Math.max(1000, deadline - Date.now())), signal },
-              ).then(res => {
-                if (res.status === 401 || res.status === 403) {
-                  authErr = new AuthExpiredError(`WebChannel forward HTTP ${res.status}`, { statusCode: res.status });
-                  abortBack();
-                } else if (res.status !== 200) {
-                  backErr = new Error(`WebChannel forward HTTP ${res.status}: ${res.body.slice(0, 240)}`);
-                  abortBack();
-                }
-              }).catch(err => {
-                backErr = err;
-                abortBack();
-              });
-            }
-          });
-          req.on('data', chunk => {
-            attemptBytes += chunk.length;
-            for (const f of parser.push(chunk)) {
-              if (f.kind === 'event') gotEvent = true;
-              handleFrame(f);
-              if (state.sawTerminal || state.sawControlStop || reconnectRequested || authErr) abortBack();
-            }
-          });
-          req.on('end', () => {
-            for (const f of parser.end()) {
-              if (f.kind === 'event') gotEvent = true;
-              handleFrame(f);
-            }
-            resolve();
-          });
-          req.on('error', err => {
-            if (!state.sawTerminal && !authErr && !signal?.aborted) backErr = backErr || err;
-            resolve();
-          });
-          req.on('close', resolve);
-        });
-        if (fwdPromise) await fwdPromise;
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        release();
-      }
+    const isTerminal = Boolean(turn.completeFlag || turn.candStatus === 2);
+    const hasText = Boolean(turn.text.trim());
+    const cloudAhead = Boolean(
+      (turn.requestId && state.requestId && turn.requestId !== state.requestId) ||
+      turn.text.length > state.text.length,
+    );
 
-      if (authErr || state.sawTerminal || state.sawControlStop || signal?.aborted) break;
-      if (backErr && attempt === 1 && !state.routedEmitted) throw backErr;
-      if (Date.now() >= deadline) { timedOut = true; break; }
-      const backLifeMs = Date.now() - backStartedAt;
-      if (gotEvent) {
-        consecutiveEmptyEof = 0;
-        backoffStep = 0;
-      } else if (attemptBytes === 0 && ++consecutiveEmptyEof >= 2) {
-        break;
-      }
-      if (!gotEvent && (attemptBytes === 0 || backLifeMs < 1000)) {
-        const delay = Math.min(1000, 250 * 2 ** backoffStep++);
-        await abortableSleep(Math.min(delay, Math.max(0, deadline - Date.now())), signal);
-      }
+    if (turn.conversationId) state.conversationId = turn.conversationId;
+    if (turn.requestId) state.requestId = turn.requestId;
+    if (turn.responseId) state.responseId = turn.responseId;
+    if (turn.text && (isTerminal || turn.text.length >= state.text.length)) state.text = turn.text;
+    mergeUnique(state.thoughtHeaders, turn.thoughtHeaders);
+    if (turn.blockingCard) state.blockingCard = turn.blockingCard;
+    if (turn.modelAttributionName) state.actualRaw.modelAttributionName = turn.modelAttributionName;
+    if (typeof turn.modeCatNum === 'number') state.actualRaw.modeCatNum = turn.modeCatNum;
+    if (typeof turn.thinkingNum === 'number') state.actualRaw.thinkingNum = turn.thinkingNum;
+    if (turn.slug) state.actualRaw.slug = turn.slug;
+
+    if (state.blockingCard || (isTerminal && hasText)) {
+      state.phase = 'COMPLETED';
+      state.done = true;
+      emitProgress();
+      return { retry: false, ahead: cloudAhead };
     }
-  } finally {
-    // Only explicit cancel sends TYPE=terminate; disconnect/handoff/shutdown must NOT.
-    if (signal?.aborted && signal.reason === 'cancel') {
-      const termPath = `${basePath}?gsessionid=${gsidQ}&VER=8&SID=${sidQ}&RID=${baseRid + 2}&AID=${state.lastAid}&TYPE=terminate&%24httpHeaders=${payload.encodedAuthHeaders}&t=1${payload.authuserQs}`;
-      await h2Request(pool, effPaHost, { ':method': 'POST', ':path': termPath, ...baseHeaders }, '', { timeoutMs: 5000 }).catch(() => {});
+    if (isTerminal) {
+      if (featureMode !== 'remy') {
+        state.phase = 'COMPLETED';
+        state.done = true;
+        state.emptyResponse = true;
+      } else {
+        if (emptyTerminalSince === null) emptyTerminalSince = Date.now();
+        if (Date.now() - emptyTerminalSince >= clockMs) {
+          state.phase = 'COMPLETED';
+          state.done = true;
+          state.emptyResponse = true;
+        }
+      }
+    } else {
+      emptyTerminalSince = null;
+    }
+    if (!state.done && (cloudAhead || !state.phase)) state.phase = 'POLLING';
+    emitProgress();
+    return { retry: false, ahead: cloudAhead };
+  };
+
+  // Phase 1: WebChannel submit + fast push stream (with non-destructive background reconciliation).
+  if (!takeover) {
+    const basePath = PROTO.gqlStreamPath;
+    const baseHeaders = {
+      origin: effOrigin,
+      referer: `${effOrigin}/`,
+      ...(auth?.cookie ? { cookie: auth.cookie } : {}),
+    };
+    const payload = buildWebChannelPayloads({
+      prompt, auth, modelSpec, featureMode, identifiers, attachments, locale, timezone, origin: effOrigin,
+    });
+    const baseRid = Math.floor(10000 + Math.random() * 80000);
+    const hsPath = `${basePath}?VER=8&RID=${baseRid}&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=${payload.encodedInitHeaders}&t=1${payload.authuserQs}`;
+    const hs = await h2Request(
+      pool,
+      effPaHost,
+      { ':method': 'POST', ':path': hsPath, ...baseHeaders, 'content-type': 'application/x-www-form-urlencoded' },
+      'count=0',
+      { timeoutMs: Math.min(20_000, Math.max(1000, deadline - Date.now())), signal },
+    );
+    if (hs.status === 401 || hs.status === 403) {
+      throw new AuthExpiredError(`WebChannel handshake HTTP ${hs.status}`, { statusCode: hs.status });
+    }
+    const gsid = String(hs.headers['x-http-session-id'] || '').trim();
+    const parsedHs = parseWebChannelHandshake(hs.body);
+    if (!gsid || !parsedHs.sid) {
+      throw new Error(`WebChannel handshake failed (HTTP ${hs.status}): ${hs.body.slice(0, 240)}`);
+    }
+    if (overrideHeartbeatMs == null && parsedHs.heartbeatMs) clockMs = parsedHs.heartbeatMs;
+    const gsidQ = encodeURIComponent(gsid);
+    const sidQ = encodeURIComponent(parsedHs.sid);
+
+    let consecutiveEmptyEof = 0;
+    let backoffStep = 0;
+    let attempt = 0;
+    let reconnectRequested = false;
+    let streamStop = false;
+    let activeAbortBack = null;
+    let reconcileTimer = null;
+    let reconcileInFlight = null;
+    const bgAbort = new AbortController();
+    const bgSignal = signal ? AbortSignal.any([signal, bgAbort.signal]) : bgAbort.signal;
+
+    const scheduleWatchdog = () => {
+      if (reconcileTimer || state.done || streamStop || authErr || signal?.aborted || !state.routedEmitted) return;
+      const baseAt = Math.max(lastProgressAt, lastReconcileAt);
+      const waitMs = Math.max(1, clockMs - (Date.now() - baseAt));
+      reconcileTimer = setTimeout(() => {
+        reconcileTimer = null;
+        if (state.done || streamStop || authErr || signal?.aborted) return;
+        if (Date.now() - Math.max(lastProgressAt, lastReconcileAt) < clockMs) {
+          scheduleWatchdog();
+          return;
+        }
+        reconcileInFlight = reconcileOnce(bgSignal)
+          .then(({ ahead }) => {
+            lastReconcileAt = Date.now();
+            if (state.done || ahead) {
+              streamStop = true;
+              activeAbortBack?.();
+            } else {
+              scheduleWatchdog();
+            }
+          })
+          .catch(err => {
+            if (bgSignal.aborted) return;
+            lastReconcileAt = Date.now();
+            if (err instanceof AuthExpiredError) {
+              authErr = err;
+              streamStop = true;
+              activeAbortBack?.();
+              return;
+            }
+            // Transient reconcile error must not disturb an active WebChannel stream.
+            scheduleWatchdog();
+          })
+          .finally(() => { reconcileInFlight = null; });
+      }, waitMs);
+    };
+
+    const handleFrame = frame => {
+      if (typeof frame.aid === 'number' && frame.aid > state.lastAid) state.lastAid = frame.aid;
+      if (frame.kind === 'complete') {
+        if (state.text.trim()) state.done = true;
+        else streamStop = true;
+        return;
+      }
+      if (frame.kind === 'reconnect') { reconnectRequested = true; return; }
+      if (frame.kind === 'stop' || frame.kind === 'close') { streamStop = true; return; }
+      if (frame.kind !== 'event') return;
+
+      const snap = extractFrameSnapshot(frame.event);
+      callbacks.onRawFrame?.(frame.event, snap);
+      if (snap.phase) state.phase = snap.phase;
+      if (snap.conversationId) state.conversationId = snap.conversationId;
+      if (snap.requestId) state.requestId = snap.requestId;
+      if (snap.responseId) state.responseId = snap.responseId;
+      if (snap.text) state.text = snap.text;
+      mergeUnique(state.statusUpdates, snap.statusUpdates);
+      mergeUnique(state.thoughtHeaders, snap.thoughtHeaders);
+      if (snap.modelAttributionName) state.actualRaw.modelAttributionName = snap.modelAttributionName;
+      if (snap.resolvedModeCategory) state.actualRaw.resolvedModeCategory = snap.resolvedModeCategory;
+      if (snap.thinkingLevel) state.actualRaw.thinkingLevel = snap.thinkingLevel;
+      if (snap.blockingCard) {
+        state.blockingCard = snap.blockingCard;
+        state.done = true;
+      }
+      if (snap.errors.length) {
+        state.errors.push(...snap.errors);
+        for (const e of snap.errors) {
+          const code = formatErrorCode(e);
+          if (AUTH_ERROR_CODES.has(code)) {
+            authErr = new AuthExpiredError(`WebChannel error code=${code}: ${e.message || ''}`, {
+              statusCode: 401,
+              routed: state.routedEmitted,
+              coords: { conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId },
+            });
+          }
+        }
+        state.done = true;
+      }
+      if (!authErr && !state.routedEmitted && state.conversationId && state.requestId) {
+        state.routedEmitted = true;
+        callbacks.onRouted?.({ conversationId: state.conversationId, requestId: state.requestId });
+        scheduleWatchdog();
+      }
+      if (snap.phase === 'FAILED' || snap.phase === 'STOPPED') {
+        state.done = true;
+      } else if (PROTO.terminalPhases.has(snap.phase)) {
+        if (state.text.trim()) state.done = true;
+        else streamStop = true;
+      }
+      emitProgress();
+    };
+
+    try {
+      while (!state.done && !streamStop && !authErr && !signal?.aborted) {
+        const rem = deadline - Date.now();
+        if (rem <= 0) { state.timedOut = true; break; }
+        attempt++;
+        reconnectRequested = false;
+        const backStartedAt = Date.now();
+        const backPath = `${basePath}?gsessionid=${gsidQ}&VER=8&RID=rpc&SID=${sidQ}&AID=${state.lastAid}&CI=0&TYPE=xmlhttp&%24httpHeaders=${payload.encodedAuthHeaders}&t=${attempt}${payload.authuserQs}`;
+        const { session, release } = await pool.acquire(effPaHost);
+        if (signal?.aborted) { release(); break; }
+        let attemptBytes = 0;
+        let gotEvent = false;
+        let backErr = null;
+        let backStatus = 0;
+        let timer = null;
+        let req = null;
+        const parser = createWebChannelFrameParser();
+        const abortBack = () => {
+          try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ }
+        };
+        activeAbortBack = abortBack;
+        const onAbort = () => abortBack();
+        signal?.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(abortBack, rem);
+
+        let fwdPromise = null;
+        try {
+          req = session.request({ ':method': 'GET', ':path': backPath, ...baseHeaders });
+          await new Promise(resolve => {
+            req.on('response', hdrs => {
+              backStatus = Number(hdrs[':status'] || 0);
+              if (backStatus === 401 || backStatus === 403) {
+                authErr = new AuthExpiredError(`WebChannel backchannel HTTP ${backStatus}`, {
+                  statusCode: backStatus,
+                  routed: state.routedEmitted,
+                  coords: { conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId },
+                });
+                abortBack();
+                return;
+              }
+              if (backStatus !== 200) {
+                backErr = new Error(`WebChannel backchannel HTTP ${backStatus}`);
+                abortBack();
+                return;
+              }
+              if (!state.sentForward) {
+                state.sentForward = true;
+                const fwdPath = `${basePath}?gsessionid=${gsidQ}&VER=8&SID=${sidQ}&RID=${baseRid + 1}&AID=${state.lastAid}&%24httpHeaders=${payload.encodedAuthHeaders}&t=1${payload.authuserQs}`;
+                fwdPromise = h2Request(
+                  pool,
+                  effPaHost,
+                  { ':method': 'POST', ':path': fwdPath, ...baseHeaders, 'content-type': 'application/x-www-form-urlencoded' },
+                  payload.forwardBody,
+                  { timeoutMs: Math.min(20_000, Math.max(1000, deadline - Date.now())), signal },
+                ).then(res => {
+                  if (res.status === 401 || res.status === 403) {
+                    authErr = new AuthExpiredError(`WebChannel forward HTTP ${res.status}`, { statusCode: res.status });
+                    abortBack();
+                  } else if (res.status !== 200) {
+                    backErr = new Error(`WebChannel forward HTTP ${res.status}: ${res.body.slice(0, 240)}`);
+                    abortBack();
+                  }
+                }).catch(err => {
+                  backErr = err;
+                  abortBack();
+                });
+              }
+            });
+            req.on('data', chunk => {
+              attemptBytes += chunk.length;
+              for (const f of parser.push(chunk)) {
+                if (f.kind === 'event') gotEvent = true;
+                handleFrame(f);
+                if (state.done || streamStop || reconnectRequested || authErr) abortBack();
+              }
+            });
+            req.on('end', () => {
+              for (const f of parser.end()) {
+                if (f.kind === 'event') gotEvent = true;
+                handleFrame(f);
+              }
+              resolve();
+            });
+            req.on('error', err => {
+              if (!state.done && !streamStop && !authErr && !signal?.aborted) backErr = backErr || err;
+              resolve();
+            });
+            req.on('close', resolve);
+          });
+          if (fwdPromise) await fwdPromise;
+        } finally {
+          clearTimeout(timer);
+          activeAbortBack = null;
+          signal?.removeEventListener('abort', onAbort);
+          release();
+        }
+
+        if (authErr || state.done || streamStop || signal?.aborted) break;
+        if (backErr && !state.routedEmitted) throw backErr;
+        if (backErr && state.routedEmitted) break;
+        if (Date.now() >= deadline) { state.timedOut = true; break; }
+        const backLifeMs = Date.now() - backStartedAt;
+        if (gotEvent) {
+          consecutiveEmptyEof = 0;
+          backoffStep = 0;
+        } else if (attemptBytes === 0 && ++consecutiveEmptyEof >= 2) {
+          break;
+        }
+        if (!gotEvent && (attemptBytes === 0 || backLifeMs < 1000)) {
+          const delay = Math.min(1000, 250 * 2 ** backoffStep++);
+          await abortableSleep(Math.min(delay, Math.max(0, deadline - Date.now())), signal);
+        }
+      }
+    } finally {
+      clearTimeout(reconcileTimer);
+      bgAbort.abort();
+      if (reconcileInFlight) await reconcileInFlight.catch(() => {});
+      // Only explicit cancel sends TYPE=terminate; disconnect/handoff/shutdown must NOT.
+      if (signal?.aborted && signal.reason === 'cancel') {
+        const termPath = `${basePath}?gsessionid=${gsidQ}&VER=8&SID=${sidQ}&RID=${baseRid + 2}&AID=${state.lastAid}&TYPE=terminate&%24httpHeaders=${payload.encodedAuthHeaders}&t=1${payload.authuserQs}`;
+        await h2Request(pool, effPaHost, { ':method': 'POST', ':path': termPath, ...baseHeaders }, '', { timeoutMs: 5000 }).catch(() => {});
+      }
     }
   }
 
   if (authErr) throw authErr;
-  const needsHnvqhb = Boolean(
-    !signal?.aborted &&
+
+  // Phase 2: Authoritative hNvQHb reconciliation when routed turn has not reached terminal truth.
+  const canReconcile = Boolean(
+    !state.done &&
+      !signal?.aborted &&
       !state.errors.length &&
       !state.blockingCard &&
       state.phase !== 'FAILED' &&
       state.phase !== 'STOPPED' &&
       state.conversationId &&
-      (state.requestId || state.responseId) &&
-      (!state.sawTerminal || !state.text.trim()),
+      (state.requestId || state.responseId),
   );
+  if (canReconcile) {
+    state.timedOut = false;
+    let backoff = Math.min(2000, clockMs);
+    const maxBackoff = Math.min(15_000, Math.max(backoff, clockMs));
+    let probed = false;
+    while (!state.done && !signal?.aborted) {
+      if (probed && Date.now() >= deadline) { state.timedOut = true; break; }
+      probed = true;
+      await reconcileOnce(signal);
+      if (state.done || signal?.aborted) break;
+      const wait = Math.min(backoff, Math.max(0, deadline - Date.now()));
+      if (wait <= 0) { state.timedOut = true; break; }
+      await abortableSleep(wait, signal);
+      backoff = Math.min(maxBackoff, backoff * 2);
+    }
+  }
+
   return {
     text: state.text,
     phase: state.phase,
-    sawTerminal: state.sawTerminal,
-    timedOut,
+    done: state.done,
+    emptyResponse: state.emptyResponse,
+    timedOut: state.timedOut,
     aborted: Boolean(signal?.aborted),
     conversationId: state.conversationId,
     requestId: state.requestId,
@@ -593,94 +781,7 @@ export async function streamTurn(pool, auth, params, callbacks = {}) {
     errors: state.errors,
     blockingCard: state.blockingCard,
     actual: computeActualAttribution(modelSpec, state.actualRaw),
-    needsHnvqhb,
   };
-}
-
-export async function pollHnvqhbUntilDone(
-  auth,
-  {
-    conversationId,
-    requestId = '',
-    responseId = '',
-    deadlineMs,
-    emptyGraceMs = 45_000,
-    signal,
-    origin = PROTO.origin,
-    requestedSpec = {},
-    onProgress,
-  },
-) {
-  let limit = 3;
-  let backoff = 2000;
-  let emptyTerminalSince = null;
-
-  while (!signal?.aborted) {
-    const rem = deadlineMs - Date.now();
-    if (rem <= 0) return { done: false, aborted: false, timedOut: true };
-    const inner = JSON.stringify([conversationId, limit, null, 1, [0], [4], null, 1]);
-    const { res, rawText } = await batchexecutePost('hNvQHb', inner, auth, {
-      origin,
-      timeoutMs: Math.min(20000, Math.max(1000, rem)),
-      signal,
-    });
-    if (res.status === 401 || res.status === 403) {
-      throw new AuthExpiredError(`hNvQHb HTTP ${res.status}`, { statusCode: res.status, routed: true });
-    }
-    if (res.status === 429 || res.status >= 500) {
-      const wait = Math.min(backoff, Math.max(0, deadlineMs - Date.now()));
-      if (wait <= 0) return { done: false, aborted: false, timedOut: true };
-      await abortableSleep(wait, signal);
-      backoff = Math.min(15000, backoff * 2);
-      continue;
-    }
-    if (!res.ok) throw new Error(`hNvQHb HTTP ${res.status}`);
-
-    const parsed = parseHnvqhbResponse(rawText, { targetReqId: requestId, targetRespId: responseId });
-    if (parsed.authExpired) {
-      throw new AuthExpiredError(`hNvQHb auth expired (${parsed.errorCode || 'login_redirect'})`, {
-        statusCode: 401,
-        routed: true,
-      });
-    }
-    if (!parsed.turn) {
-      limit = 15;
-    } else {
-      const t = parsed.turn;
-      const isTerminal = t.completeFlag || t.candStatus === 2;
-      const hasText = Boolean(t.text.trim());
-      onProgress?.({
-        phase: isTerminal && hasText ? 'COMPLETED' : 'POLLING',
-        thoughtHeaders: t.thoughtHeaders,
-        textPreview: t.text.slice(-240),
-        outputChars: t.text.length,
-      });
-      const finish = emptyResponse => ({
-        done: true,
-        emptyResponse,
-        conversationId: t.conversationId || conversationId,
-        requestId: t.requestId || requestId,
-        responseId: t.responseId || responseId,
-        text: t.text,
-        thoughtHeaders: t.thoughtHeaders,
-        blockingCard: t.blockingCard,
-        actual: computeActualAttribution(requestedSpec, t),
-      });
-      if (t.blockingCard || (isTerminal && hasText)) return finish(false);
-      if (isTerminal) {
-        // Remy may emit a system auto-continuation child turn shortly after an empty parent completes.
-        if (emptyTerminalSince === null) emptyTerminalSince = Date.now();
-        if (Date.now() - emptyTerminalSince >= emptyGraceMs) return finish(true);
-      } else {
-        emptyTerminalSince = null;
-      }
-    }
-    const wait = Math.min(backoff, Math.max(0, deadlineMs - Date.now()));
-    if (wait <= 0) return { done: false, aborted: false, timedOut: true };
-    await abortableSleep(wait, signal);
-    backoff = Math.min(15000, backoff * 2);
-  }
-  return { done: false, aborted: true, timedOut: false };
 }
 
 const SCOTTY_CACHE_MAX = 256;

@@ -331,7 +331,7 @@ export function buildWebChannelPayloads({
     query,
     enableTokenStreaming: true,
     disableQuiz: false,
-    clientCapabilities: ['AST', 'MULTI_MODE_PICKER'],
+    clientCapabilities: ['MULTI_MODE_PICKER'],
     isAgentChat: Boolean(featureEnum),
     clientTurnId: turnId,
     identifiers: ids,
@@ -417,7 +417,8 @@ function classifyWebChannelFrame(frame) {
       continue;
     }
     if (tag === 'c' && Array.isArray(payload)) {
-      out.push({ kind: 'session', aid, sid: typeof payload[1] === 'string' ? payload[1] : '' });
+      const hb = typeof payload[5] === 'number' && payload[5] >= 100 ? payload[5] : null;
+      out.push({ kind: 'session', aid, sid: typeof payload[1] === 'string' ? payload[1] : '', heartbeatMs: hb });
       continue;
     }
     if (!Array.isArray(payload)) continue;
@@ -549,6 +550,16 @@ export function createWebChannelFrameParser({ maxFrameBytes = 4 * 1024 * 1024 } 
       buf += decoder.end();
       return drain(true);
     },
+  };
+}
+
+export function parseWebChannelHandshake(body) {
+  const parser = createWebChannelFrameParser();
+  const frames = [...parser.push(String(body || '')), ...parser.end()];
+  const session = frames.find(f => f.kind === 'session' && f.sid);
+  return {
+    sid: session?.sid || '',
+    heartbeatMs: session?.heartbeatMs ?? null,
   };
 }
 
@@ -754,7 +765,7 @@ export function extractFrameSnapshot(item) {
     for (const su of resp.statusUpdateResponses) {
       if (!su || typeof su !== 'object') continue;
       if (su.remyProcessingState?.remyModelThoughtSummary) {
-        collectStrings(su.remyProcessingState.remyModelThoughtSummary, thKeys, snap.thoughtHeaders);
+        collectStrings(su.remyProcessingState.remyModelThoughtSummary, [...thKeys, 'text'], snap.thoughtHeaders);
       }
       collectStrings(su, suKeys, snap.statusUpdates, suSkip);
     }

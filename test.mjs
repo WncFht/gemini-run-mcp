@@ -37,12 +37,14 @@ import {
   MODE_CATEGORY,
   THINKING_LEVEL,
   THINKING_LEVEL_ENUM_TO_INT,
+  buildWebChannelPayloads,
   buildWebUrl,
   computeActualAttribution,
   createWebChannelFrameParser,
   detectBlockingCard,
   extractFrameSnapshot,
   parseHnvqhbResponse,
+  parseWebChannelHandshake,
   resolveModelAndEffort,
 } from './protocol.mjs';
 import { readRunReadOnly } from './run-reader.mjs';
@@ -52,9 +54,8 @@ import {
   H2Pool,
   clearScottyCache,
   configureProxy,
-  pollHnvqhbUntilDone,
+  executeTurn,
   scottyUpload,
-  streamTurn,
 } from './transport.mjs';
 
 const selfDir = import.meta.dirname;
@@ -406,6 +407,17 @@ test('protocol: WebChannel frame parser handles split UTF-8/emoji, bad JSON, max
     extractFrameSnapshot({ data: { generate: { phase: 'COMPLETED', turn: { response: { finalResponse: true, modelResponses: [{ markdownResponse: cannedOnly }] } } } } }).text,
     cannedOnly,
   );
+
+  // Handshake parser extracts sid and server-negotiated heartbeatMs; remyModelThoughtSummary.text populates thoughtHeaders.
+  assert.deepEqual(parseWebChannelHandshake('51\n[[0,["c","sid-hb","",8,15,30000]]]\n'), { sid: 'sid-hb', heartbeatMs: 30000 });
+  assert.deepEqual(parseWebChannelHandshake('20\n[[0,["c","sid-only"]]]\n'), { sid: 'sid-only', heartbeatMs: null });
+  const thSnap = extractFrameSnapshot({
+    data: { generate: { phase: 'STREAMING', turn: { response: { statusUpdateResponses: [{ remyProcessingState: { remyModelThoughtSummary: { text: 'Planning table comparison' } } }] } } } },
+  });
+  assert.deepEqual(thSnap.thoughtHeaders, ['Planning table comparison']);
+  const pld = buildWebChannelPayloads({ prompt: 'hi', auth: { cookie: '', authuser: '0', apiKey: 'k' }, modelSpec: { modeCategoryNum: 3, modeCategory: 'MODE_CATEGORY_PRO', thinkingNum: 2, thinkingLevel: 'THINKING_LEVEL_EXTENDED', modeId: '' } });
+  const req0 = JSON.parse(new URLSearchParams(pld.forwardBody).get('req0___data__'));
+  assert.deepEqual(req0.sessionRequest.initialRequest.sessionStart.bard.requestTemplate.clientCapabilities, ['MULTI_MODE_PICKER']);
 });
 
 test('protocol: parseHnvqhbResponse auth expiry, no false positive on ServiceLogin text, strict ID match, exact indices, 151/154 cards', () => {
@@ -830,21 +842,46 @@ try {
   await runTlsSubprocess(script, { TEST_KEY: keyPath, TEST_CERT: certPath });
 });
 
-test('transport: streamTurn gates backchannel 200, aborts on fwd 500, >8 reconnects, empty EOF, 1061, terminate policy', async () => {
+test('transport: executeTurn push + protocol-heartbeat reconcile, stalled stream recovery, reconnects, 1061, terminate policy', async () => {
   const script = String.raw`
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import http2 from 'node:http2';
 import { readFileSync } from 'node:fs';
-import { AuthExpiredError, H2Pool, streamTurn } from './transport.mjs';
+import { AuthExpiredError, H2Pool, executeTurn } from './transport.mjs';
 
 const key = readFileSync(process.env.TEST_KEY);
 const cert = readFileSync(process.env.TEST_CERT);
 
 const frame = entries => { const j = JSON.stringify(entries); return j.length + '\n' + j + '\n'; };
 const ev = (aid, obj) => [aid, [{ event: { payloadJson: JSON.stringify(obj) } }]];
+const makeBatch = (rpcId, payload) => {
+  const f = JSON.stringify([['wrb.fr', rpcId, JSON.stringify(payload), null, null, null, 'generic']]);
+  return ")]}'\n\n" + f.length + '\n' + f + '\n';
+};
+const makeTurn = ({ conversationId = 'c_1', requestId = 'r_1', responseId = 'rc_1', parentRequestId = '', userPrompts = ['p'], text = '', completeFlag = false, candStatus = 1 } = {}) => {
+  const t3 = new Array(32).fill(null);
+  const cand = new Array(38).fill(null);
+  cand[0] = responseId; cand[1] = [text]; cand[8] = [candStatus];
+  t3[0] = [cand]; t3[9] = completeFlag; t3[24] = 3; t3[25] = 2;
+  return [[conversationId, requestId], parentRequestId ? [conversationId, parentRequestId] : [], [userPrompts], t3];
+};
 
 let scenario = '';
 let stats = {};
+let hnvqhbReply = () => makeBatch('hNvQHb', [[]]);
+
+const httpSrv = http.createServer((req, res) => {
+  req.resume();
+  req.on('end', () => {
+    stats.hnvqhbCalls = (stats.hnvqhbCalls || 0) + 1;
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end(hnvqhbReply(stats.hnvqhbCalls));
+  });
+});
+await new Promise(r => httpSrv.listen(0, '127.0.0.1', r));
+const origin = 'http://127.0.0.1:' + httpSrv.address().port;
+
 const server = http2.createSecureServer({ key, cert });
 server.on('stream', (stream, hdrs) => {
   const url = new URL(hdrs[':path'], 'https://localhost');
@@ -859,10 +896,11 @@ server.on('stream', (stream, hdrs) => {
       return;
     }
     if (method === 'POST' && url.searchParams.get('RID') !== null && !url.searchParams.get('SID')) {
-      // Handshake
       stats.handshakes = (stats.handshakes || 0) + 1;
       stream.respond({ ':status': 200, 'x-http-session-id': 'gs-1' });
-      stream.end(frame([[0, ['c', 'sid-1']]]));
+      // Negotiate 120ms heartbeat for fast stall-reconciliation scenarios, 30000ms otherwise.
+      const hb = (scenario === 'stall-done' || scenario === 'stall-ahead') ? 120 : 30000;
+      stream.end(frame([[0, ['c', 'sid-1', '', 8, 15, hb]]]));
       return;
     }
     if (method === 'GET' && url.searchParams.get('RID') === 'rpc') {
@@ -902,7 +940,6 @@ server.on('stream', (stream, hdrs) => {
             [2, [{ sessionResponse: { reconnect: {} } }]],
           ]));
         } else {
-          // Empty EOFs on attempt 2 & 3 trigger consecutiveEmptyEof >= 2 circuit breaker.
           stream.end();
         }
         return;
@@ -927,6 +964,19 @@ server.on('stream', (stream, hdrs) => {
         stream.write(frame([ev(1, { data: { generate: { conversationId: 'c_h', requestId: 'r_h', phase: 'STREAMING' } } })]));
         return;
       }
+      if (scenario === 'stall-done' || scenario === 'stall-ahead') {
+        // Emit partial text then stall with periodic noop heartbeats (never sends terminal frame).
+        stream.respond({ ':status': 200 });
+        stream.write(frame([
+          ev(1, { data: { generate: { conversationId: 'c_st', requestId: 'r_st', phase: 'STREAMING', turn: { response: { modelResponses: [{ markdownResponse: 'partial-2k' }] } } } } }),
+        ]));
+        const iv = setInterval(() => {
+          if (stream.closed || stream.destroyed) return clearInterval(iv);
+          try { stream.write(frame([[2, ['noop']]])); } catch { clearInterval(iv); }
+        }, 40);
+        stream.on('close', () => { clearInterval(iv); stats.stalledStreamClosed = true; });
+        return;
+      }
       return;
     }
     if (method === 'POST' && url.searchParams.get('SID')) {
@@ -945,7 +995,7 @@ server.on('stream', (stream, hdrs) => {
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const paHost = 'https://127.0.0.1:' + server.address().port;
-const auth = { cookie: '__Secure-1PSID=test; SAPISID=sap', authuser: '0', apiKey: 'k', paHost };
+const auth = { cookie: '__Secure-1PSID=test; SAPISID=sap', authuser: '0', apiKey: 'k', bl: 'boq_test', paHost };
 const modelSpec = { modeCategoryNum: 3, modeCategory: 'MODE_CATEGORY_PRO', thinkingNum: 2, thinkingLevel: 'THINKING_LEVEL_EXTENDED', modeId: '' };
 const pool = new H2Pool();
 
@@ -954,40 +1004,43 @@ try {
   stats = {};
   const pre = new AbortController();
   pre.abort('cancel');
-  await assert.rejects(() => streamTurn(pool, auth, { prompt: 'hi', modelSpec, signal: pre.signal }));
+  await assert.rejects(() => executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin, signal: pre.signal }));
   assert.equal(stats.handshakes || 0, 0);
 
   // 1) Backchannel non-200 prevents forward POST.
   scenario = 'back-500'; stats = {};
-  await assert.rejects(() => streamTurn(pool, auth, { prompt: 'hi', modelSpec }), /backchannel HTTP 500/);
+  await assert.rejects(() => executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin }), /backchannel HTTP 500/);
   assert.equal(stats.forwards || 0, 0);
 
   // 2) Forward 500 immediately aborts backchannel.
   scenario = 'fwd-500'; stats = {};
-  await assert.rejects(() => streamTurn(pool, auth, { prompt: 'hi', modelSpec }), /forward HTTP 500/);
+  await assert.rejects(() => executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin }), /forward HTTP 500/);
   for (let i = 0; i < 20 && !stats.backClosedOnFwd500; i++) await new Promise(r => setTimeout(r, 10));
   assert.equal(stats.backClosedOnFwd500, true);
 
-  // 3) >8 reconnects (10 reconnects) complete cleanly with no hard cap of 8.
+  // 3) >8 reconnects (10 reconnects) complete cleanly with zero hNvQHb calls.
   scenario = 'reconnect-10'; stats = {};
-  const rc10 = await streamTurn(pool, auth, { prompt: 'hi', modelSpec });
+  const rc10 = await executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin });
   assert.equal(stats.backAttempts, 11);
   assert.equal(rc10.text, 'after-10');
-  assert.equal(rc10.sawTerminal, true);
+  assert.equal(rc10.done, true);
+  assert.equal(stats.hnvqhbCalls || 0, 0);
   assert.equal(stats.terminates || 0, 0);
 
-  // 4) reconnect does NOT set sawTerminal; consecutiveEmptyEof >= 2 circuit breaks cleanly.
+  // 4) reconnect + consecutive empty EOFs seamlessly reconcile via hNvQHb.
   scenario = 'reconnect-only'; stats = {};
-  const ro = await streamTurn(pool, auth, { prompt: 'hi', modelSpec });
-  assert.equal(ro.sawTerminal, false);
-  assert.equal(ro.needsHnvqhb, true);
+  hnvqhbReply = () => makeBatch('hNvQHb', [[makeTurn({ conversationId: 'c_ro', requestId: 'r_ro', responseId: 'rc_ro', text: 'reconciled-after-eof', completeFlag: true, candStatus: 2 })]]);
+  const ro = await executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin });
+  assert.equal(ro.done, true);
+  assert.equal(ro.text, 'reconciled-after-eof');
   assert.equal(stats.backAttempts, 3);
+  assert.equal(stats.hnvqhbCalls, 1);
 
   // 5) code=1061 in same frame as conversationId/requestId throws AuthExpiredError and does NOT call onRouted.
   scenario = 'err-1061'; stats = {};
   let routedCalled = false;
   await assert.rejects(
-    () => streamTurn(pool, auth, { prompt: 'hi', modelSpec }, { onRouted: () => { routedCalled = true; } }),
+    () => executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin }, { onRouted: () => { routedCalled = true; } }),
     AuthExpiredError,
   );
   assert.equal(routedCalled, false);
@@ -995,33 +1048,66 @@ try {
   // 6) abort('shutdown') must NOT send TYPE=terminate; abort('cancel') MUST send TYPE=terminate.
   scenario = 'hang-shutdown'; stats = {};
   const acShut = new AbortController();
-  const pShut = streamTurn(pool, auth, { prompt: 'hi', modelSpec, signal: acShut.signal }, {
+  const rShut = await executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin, signal: acShut.signal }, {
     onRouted: () => acShut.abort('shutdown'),
   });
-  const rShut = await pShut;
   assert.equal(rShut.aborted, true);
   assert.equal(stats.terminates || 0, 0);
 
   scenario = 'hang-cancel'; stats = {};
   const acCan = new AbortController();
-  const pCan = streamTurn(pool, auth, { prompt: 'hi', modelSpec, signal: acCan.signal }, {
+  const rCan = await executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin, signal: acCan.signal }, {
     onRouted: () => acCan.abort('cancel'),
   });
-  const rCan = await pCan;
   assert.equal(rCan.aborted, true);
   assert.equal(stats.terminates, 1);
 
-  // 7) Explicit FAILED / STOPPED with empty text must NOT trigger needsHnvqhb.
+  // 7) Explicit FAILED / STOPPED with empty text must NOT reconcile via hNvQHb.
   for (const [sc, phase] of [['empty-failed', 'FAILED'], ['empty-stopped', 'STOPPED']]) {
     scenario = sc; stats = {};
-    const res = await streamTurn(pool, auth, { prompt: 'hi', modelSpec });
+    const res = await executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin });
     assert.equal(res.phase, phase);
     assert.equal(res.text, '');
-    assert.equal(res.needsHnvqhb, false);
+    assert.equal(stats.hnvqhbCalls || 0, 0);
   }
+
+  // 8) Mid-stream silent hang (noop only after partial text) reconciles at handshake-negotiated heartbeat (120ms),
+  //    recovers full cloud answer without waiting for timeoutMs and without sending TYPE=terminate.
+  scenario = 'stall-done'; stats = {};
+  hnvqhbReply = () => makeBatch('hNvQHb', [[makeTurn({ conversationId: 'c_st', requestId: 'r_st', responseId: 'rc_st', text: 'full-18k-answer', completeFlag: true, candStatus: 2 })]]);
+  const t0 = Date.now();
+  const rStall = await executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin, timeoutMs: 30_000 });
+  assert.equal(rStall.done, true);
+  assert.equal(rStall.timedOut, false);
+  assert.equal(rStall.text, 'full-18k-answer');
+  assert.ok(Date.now() - t0 < 3000, 'should recover at heartbeat, not wait for 30s timeout');
+  assert.equal(stats.terminates || 0, 0);
+  for (let i = 0; i < 20 && !stats.stalledStreamClosed; i++) await new Promise(r => setTimeout(r, 10));
+  assert.equal(stats.stalledStreamClosed, true);
+
+  // 9) Mid-stream stale WebChannel where cloud is already ahead on a system continuation turn drops wedged stream
+  //    and completes via reconcile loop without TYPE=terminate.
+  scenario = 'stall-ahead'; stats = {};
+  hnvqhbReply = n => n === 1
+    ? makeBatch('hNvQHb', [[
+        makeTurn({ conversationId: 'c_st', requestId: 'r_sys', responseId: 'rc_sys', parentRequestId: 'r_st', userPrompts: [], text: 'partial-2k-plus-more', completeFlag: false, candStatus: 1 }),
+        makeTurn({ conversationId: 'c_st', requestId: 'r_st', responseId: 'rc_st', text: '', completeFlag: true, candStatus: 2 }),
+      ]])
+    : makeBatch('hNvQHb', [[
+        makeTurn({ conversationId: 'c_st', requestId: 'r_sys', responseId: 'rc_sys', parentRequestId: 'r_st', userPrompts: [], text: 'complete-from-continuation', completeFlag: true, candStatus: 2 }),
+        makeTurn({ conversationId: 'c_st', requestId: 'r_st', responseId: 'rc_st', text: '', completeFlag: true, candStatus: 2 }),
+      ]]);
+  const rAhead = await executeTurn(pool, auth, { prompt: 'hi', modelSpec, origin, timeoutMs: 30_000 });
+  assert.equal(rAhead.done, true);
+  assert.equal(rAhead.requestId, 'r_sys');
+  assert.equal(rAhead.text, 'complete-from-continuation');
+  assert.equal(stats.terminates || 0, 0);
+  for (let i = 0; i < 20 && !stats.stalledStreamClosed; i++) await new Promise(r => setTimeout(r, 10));
+  assert.equal(stats.stalledStreamClosed, true);
 } finally {
   pool.closeAll({ force: true });
   server.close();
+  httpSrv.close();
 }
 `;
   await runTlsSubprocess(script, {
@@ -1030,7 +1116,7 @@ try {
   });
 });
 
-test('transport: pollHnvqhbUntilDone retries 503, handles auth expiry, expands limit 3->15, detects completion', async () => {
+test('transport: executeTurn takeover retries 503, handles auth expiry, follows delayed continuation, rejects empty', async () => {
   const seenLimits = [];
   let mode = 'sequence';
   let step = 0;
@@ -1054,10 +1140,6 @@ test('transport: pollHnvqhbUntilDone retries 503, handles auth expiry, expands l
       step++;
       if (step === 1) {
         res.writeHead(503).end('try again');
-      } else if (step === 2) {
-        // Missing target turn expands limit from 3 to 15.
-        res.writeHead(200, { 'content-type': 'text/plain' });
-        res.end(makeBatchexecute('hNvQHb', [[makeHnvqhbTurn({ requestId: 'r_other', text: 'wrong' })]]));
       } else {
         res.writeHead(200, { 'content-type': 'text/plain' });
         res.end(makeBatchexecute('hNvQHb', [[
@@ -1069,31 +1151,33 @@ test('transport: pollHnvqhbUntilDone retries 503, handles auth expiry, expands l
   const addr = await listen(srv);
   const origin = `http://127.0.0.1:${addr.port}`;
   const auth = { cookie: '__Secure-1PSID=test', authuser: '0', bl: 'boq_test' };
+  const pool = new H2Pool();
   try {
-    const done = await pollHnvqhbUntilDone(auth, {
-      conversationId: 'c_1234567890abcdef',
-      requestId: 'r_target',
-      deadlineMs: Date.now() + 15_000,
+    const done = await executeTurn(pool, auth, {
+      takeover: true,
+      identifiers: { conversationId: 'c_1234567890abcdef', requestId: 'r_target' },
+      modelSpec: { modeCategoryNum: 3, thinkingNum: 2 },
+      timeoutMs: 15_000,
+      heartbeatMs: 100,
       origin,
-      requestedSpec: { modeCategoryNum: 3, thinkingNum: 2 },
     });
     assert.equal(done.done, true);
     assert.equal(done.text, 'done-answer');
-    assert.deepEqual(seenLimits, [3, 3, 15]);
+    assert.deepEqual(seenLimits, [10, 10]);
     assert.equal(done.actual.downgraded, false);
 
     mode = 'http-401';
     await assert.rejects(
-      () => pollHnvqhbUntilDone(auth, { conversationId: 'c_1', requestId: 'r_1', deadlineMs: Date.now() + 5000, origin }),
+      () => executeTurn(pool, auth, { takeover: true, identifiers: { conversationId: 'c_1', requestId: 'r_1' }, timeoutMs: 5000, heartbeatMs: 100, origin }),
       AuthExpiredError,
     );
     mode = 'wrb-7';
     await assert.rejects(
-      () => pollHnvqhbUntilDone(auth, { conversationId: 'c_1', requestId: 'r_1', deadlineMs: Date.now() + 5000, origin }),
+      () => executeTurn(pool, auth, { takeover: true, identifiers: { conversationId: 'c_1', requestId: 'r_1' }, timeoutMs: 5000, heartbeatMs: 100, origin }),
       AuthExpiredError,
     );
 
-    // Empty terminal parent waits through emptyGraceMs for a delayed system continuation child,
+    // Empty terminal parent waits one heartbeatMs for a delayed system continuation child,
     // and flags emptyResponse=true if no text ever arrives.
     let graceCalls = 0;
     mode = 'grace-recover';
@@ -1121,11 +1205,11 @@ test('transport: pollHnvqhbUntilDone retries 503, handles auth expiry, expands l
         }
       });
     });
-    const recovered = await pollHnvqhbUntilDone(auth, {
-      conversationId: 'c_grace',
-      requestId: 'r_p',
-      deadlineMs: Date.now() + 10_000,
-      emptyGraceMs: 5000,
+    const recovered = await executeTurn(pool, auth, {
+      takeover: true,
+      identifiers: { conversationId: 'c_grace', requestId: 'r_p' },
+      timeoutMs: 10_000,
+      heartbeatMs: 500,
       origin,
     });
     assert.equal(recovered.done, true);
@@ -1134,17 +1218,18 @@ test('transport: pollHnvqhbUntilDone retries 503, handles auth expiry, expands l
     assert.equal(recovered.text, 'recovered-from-system-turn');
 
     mode = 'grace-empty';
-    const emptyDone = await pollHnvqhbUntilDone(auth, {
-      conversationId: 'c_empty',
-      requestId: 'r_empty',
-      deadlineMs: Date.now() + 10_000,
-      emptyGraceMs: 50,
+    const emptyDone = await executeTurn(pool, auth, {
+      takeover: true,
+      identifiers: { conversationId: 'c_empty', requestId: 'r_empty' },
+      timeoutMs: 10_000,
+      heartbeatMs: 80,
       origin,
     });
     assert.equal(emptyDone.done, true);
     assert.equal(emptyDone.emptyResponse, true);
     assert.equal(emptyDone.text, '');
   } finally {
+    pool.closeAll({ force: true });
     await closeServer(srv);
   }
 });

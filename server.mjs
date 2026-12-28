@@ -9,7 +9,7 @@ import { prepareTurnContext } from './context.mjs';
 import { buildWebUrl, formatErrorCode, MODE_CATEGORY, resolveModelAndEffort } from './protocol.mjs';
 import { cloudSessionPattern, isOwnerDead, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
 import * as store from './store.mjs';
-import { AuthExpiredError, configureProxy, H2Pool, pollHnvqhbUntilDone, scottyUpload, streamTurn } from './transport.mjs';
+import { AuthExpiredError, configureProxy, executeTurn, H2Pool, scottyUpload } from './transport.mjs';
 
 const { config: c } = store;
 // Must run before any auth CLI command or outbound HTTP/2 / fetch call.
@@ -208,49 +208,6 @@ function applyTurnFields(state, src, authuser) {
   if (src.blockingCard) state.blockingCard = src.blockingCard;
 }
 
-async function runPollLoop(state, auth, modelSpec, timeoutMs, controller, saveProgress, getText, setText) {
-  let curAuth = auth, retriedAuth = false;
-  const deadlineMs = Math.max(state.startedAt + timeoutMs, Date.now() + 30_000);
-  for (;;) {
-    try {
-      const poll = await pollHnvqhbUntilDone(curAuth, {
-        conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId,
-        deadlineMs, signal: controller.signal, requestedSpec: modelSpec,
-        onProgress: p => saveProgress({
-          ...(p.phase ? { phase: p.phase } : {}),
-          ...(p.thoughtHeaders?.length ? { thoughtHeaders: p.thoughtHeaders } : {}),
-          ...(p.outputChars ? { outputChars: p.outputChars } : {}),
-          ...(p.textPreview ? { preview: p.textPreview } : {}),
-        }),
-      });
-      if (poll.aborted || controller.signal.aborted) return { status: 'cancelled', error: 'Cancelled by user.', fullText: getText() };
-      if (!poll.done) return { status: 'timeout', errorCode: 'timeout', error: `Timed out after ${timeoutMs}ms while polling hNvQHb.`, fullText: getText() };
-      if (poll.text) setText(poll.text);
-      applyTurnFields(state, poll, curAuth.authuser);
-      if (poll.blockingCard) return { status: 'needs_input', error: '', fullText: getText() };
-      if (!getText().trim()) {
-        state.errorCode = 'empty_response';
-        return { status: 'failed', error: 'Gemini completed without returning any text.', fullText: '' };
-      }
-      return { status: 'completed', error: '', fullText: getText() };
-    } catch (err) {
-      if (controller.signal.aborted) return { status: 'cancelled', error: 'Cancelled by user.', fullText: getText() };
-      if (err instanceof AuthExpiredError) {
-        if (!retriedAuth) {
-          retriedAuth = true;
-          const next = await tryRefreshAuth(curAuth.updatedAt);
-          if (controller.signal.aborted) return { status: 'cancelled', error: 'Cancelled by user.', fullText: getText() };
-          if (next) { curAuth = next; continue; }
-        }
-        state.errorCode = 'auth_expired';
-        return { status: 'failed', error: authExpiredMsg, fullText: getText() };
-      }
-      state.errorCode = 'poll_error';
-      return { status: 'failed', error: err.message, fullText: getText() };
-    }
-  }
-}
-
 function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeoutMs, unlock, releaseSlot, takeover = false }) {
   const controller = new AbortController();
   let latestText = '';
@@ -261,79 +218,76 @@ function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeou
   const saveProgress = createThrottledSaver(state);
   workers.set(state.runId, { state, controller, unlock, releaseSlot, abortPollTimer, getText: () => latestText });
 
-  const fallbackPoll = async curAuth => {
-    saveProgress({ phase: 'POLLING' }, true);
-    return runPollLoop(state, curAuth, modelSpec, timeoutMs, controller, saveProgress, () => latestText, t => { latestText = t; });
-  };
+  const deadlineMs = takeover ? Math.max(state.startedAt + timeoutMs, Date.now() + 20_000) : state.startedAt + timeoutMs;
 
   void (async () => {
     let result;
     try {
-      if (takeover) {
-        result = await runPollLoop(state, auth, modelSpec, timeoutMs, controller, saveProgress, () => latestText, t => { latestText = t; });
-      } else {
-        let curAuth = auth, retriedAuth = false;
-        const identifiers = state.conversationId
-          ? { conversationId: state.conversationId, ...(state.parentRequestId && state.parentResponseId ? { parentRequestId: state.parentRequestId, parentResponseId: state.parentResponseId } : {}) }
-          : {};
-        for (;;) {
-          try {
-            const res = await streamTurn(pool, curAuth, {
-              prompt, modelSpec, featureMode: state.featureMode || c.featureMode || 'remy',
-              identifiers, attachments, timeoutMs, signal: controller.signal,
-            }, {
-              onRouted: ({ conversationId, requestId }) => saveProgress({
-                conversationId, requestId, webUrl: buildWebUrl(conversationId, curAuth.authuser),
-                resumable: true, phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
-              }, true),
-              onProgress: p => saveProgress({
-                ...(p.phase ? { phase: p.phase } : {}),
-                ...(p.statusUpdates?.length ? { statusUpdates: p.statusUpdates } : {}),
-                ...(p.thoughtHeaders?.length ? { thoughtHeaders: p.thoughtHeaders } : {}),
-                outputChars: p.outputChars ?? state.outputChars,
-                ...(p.textPreview ? { preview: p.textPreview } : {}),
-              }),
-            });
-            if (res.text) latestText = res.text;
-            applyTurnFields(state, res, curAuth.authuser);
-            if (controller.signal.aborted) result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText };
-            else if (res.needsHnvqhb) result = await fallbackPoll(curAuth);
-            else if (res.blockingCard) result = { status: 'needs_input', error: '', fullText: latestText };
-            else if (res.errors?.length) {
-              state.errorCode = formatErrorCode(res.errors[0]);
-              result = { status: 'failed', error: res.errors[0].message || JSON.stringify(res.errors[0]).slice(0, 300), fullText: latestText };
-            } else if (res.timedOut) {
-              state.errorCode = 'timeout';
-              result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
-            } else if (res.phase === 'FAILED') result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
-            else if (res.phase === 'STOPPED') result = { status: 'cancelled', error: 'Gemini reported phase STOPPED.', fullText: latestText };
-            else if (!latestText.trim()) {
-              state.errorCode = res.sawTerminal ? 'empty_response' : 'incomplete_stream';
-              result = {
-                status: 'failed',
-                error: res.sawTerminal ? 'Gemini completed without returning any text.' : 'WebChannel stream ended before completion without output.',
-                fullText: '',
-              };
-            } else result = { status: 'completed', error: '', fullText: latestText };
-            break;
-          } catch (err) {
+      let curAuth = auth, retriedAuth = false;
+      for (;;) {
+        const isTakeover = takeover || isRouted(state);
+        const identifiers = isTakeover
+          ? { conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId }
+          : (state.conversationId
+            ? { conversationId: state.conversationId, ...(state.parentRequestId && state.parentResponseId ? { parentRequestId: state.parentRequestId, parentResponseId: state.parentResponseId } : {}) }
+            : {});
+        try {
+          const res = await executeTurn(pool, curAuth, {
+            prompt, modelSpec, featureMode: state.featureMode || c.featureMode || 'remy',
+            identifiers, attachments, takeover: isTakeover,
+            timeoutMs: Math.max(1000, deadlineMs - Date.now()),
+            signal: controller.signal,
+          }, {
+            onRouted: ({ conversationId, requestId }) => saveProgress({
+              conversationId, requestId, webUrl: buildWebUrl(conversationId, curAuth.authuser),
+              resumable: true, phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
+            }, true),
+            onProgress: p => saveProgress({
+              ...(p.phase ? { phase: p.phase } : {}),
+              ...(p.requestId ? { requestId: p.requestId } : {}),
+              ...(p.responseId ? { responseId: p.responseId } : {}),
+              ...(p.statusUpdates?.length ? { statusUpdates: p.statusUpdates } : {}),
+              ...(p.thoughtHeaders?.length ? { thoughtHeaders: p.thoughtHeaders } : {}),
+              outputChars: p.outputChars ?? state.outputChars,
+              ...(p.textPreview ? { preview: p.textPreview } : {}),
+            }),
+          });
+          if (res.text) latestText = res.text;
+          applyTurnFields(state, res, curAuth.authuser);
+          if (controller.signal.aborted || res.aborted) result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText };
+          else if (res.blockingCard) result = { status: 'needs_input', error: '', fullText: latestText };
+          else if (res.errors?.length) {
+            state.errorCode = formatErrorCode(res.errors[0]);
+            result = { status: 'failed', error: res.errors[0].message || JSON.stringify(res.errors[0]).slice(0, 300), fullText: latestText };
+          } else if (res.timedOut) {
+            state.errorCode = 'timeout';
+            result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
+          } else if (res.phase === 'FAILED') result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
+          else if (res.phase === 'STOPPED') result = { status: 'cancelled', error: 'Gemini reported phase STOPPED.', fullText: latestText };
+          else if (!latestText.trim()) {
+            state.errorCode = res.done || res.emptyResponse ? 'empty_response' : 'incomplete_stream';
+            result = {
+              status: 'failed',
+              error: res.done || res.emptyResponse ? 'Gemini completed without returning any text.' : 'Turn ended before completion without output.',
+              fullText: '',
+            };
+          } else result = { status: 'completed', error: '', fullText: latestText };
+          break;
+        } catch (err) {
+          if (controller.signal.aborted) { result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText }; break; }
+          if (err instanceof AuthExpiredError && !retriedAuth) {
+            retriedAuth = true;
+            const next = await tryRefreshAuth(curAuth.updatedAt);
             if (controller.signal.aborted) { result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText }; break; }
-            if (err instanceof AuthExpiredError) {
-              const next = await tryRefreshAuth(curAuth.updatedAt);
-              if (controller.signal.aborted) { result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText }; break; }
-              if (next) {
-                curAuth = next;
-                if (!isRouted(state) && !retriedAuth) { retriedAuth = true; continue; }
-                if (isRouted(state)) { result = await fallbackPoll(curAuth); break; }
-              }
-              state.errorCode = 'auth_expired';
-              result = { status: 'failed', error: authExpiredMsg, fullText: latestText };
-              break;
-            }
-            if (isRouted(state)) { result = await fallbackPoll(curAuth); break; }
-            result = { status: 'failed', error: err.message, fullText: latestText };
+            if (next) { curAuth = next; continue; }
+          }
+          if (err instanceof AuthExpiredError) {
+            state.errorCode = 'auth_expired';
+            result = { status: 'failed', error: authExpiredMsg, fullText: latestText };
             break;
           }
+          result = { status: 'failed', error: err.message, fullText: latestText };
+          break;
         }
       }
     } catch (err) {
