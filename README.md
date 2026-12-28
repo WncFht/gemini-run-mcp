@@ -8,9 +8,9 @@
 
 - **非阻塞并发与 0 Token 唤醒**：`gemini_run` 默认立即返回 `(sessionId, runId)`；长思考任务在后台挂一条 `gemini-run-wait`，完成瞬间自动唤醒，不再浪费宿主模型的轮询配额。
 - **零抄写投喂本地文件与多模态**：直接传本地路径 `files`（代码、截图、PDF、音视频）和 `gitDiff`，由 MCP 服务端直读磁盘投喂，主模型无需把文件内容抄进上下文。
-- **极简纯 HTTP 通信与云端真值收割**：零 `curl`、零第三方依赖，全程复用 Node.js 原生 `fetch()`（同源 GraphQL 提交任务拿到路由坐标即断流，随后由云端权威状态 `hNvQHb` 单源收割）；天然避免长连接流压积压，支持多子智能体自动续写链收敛，且 MCP 重启后无缝接管绝不丢任务。
-- **网页端双向接力**：每次调用返回对应的 `webUrl`（`gemini.google.com/app/...`），也可以把浏览器里聊到一半的 `c_...` 会话直接传给 `sessionId` 继续推进。
-- **单账号无感续期**：原生 WebSocket CDP 登录并维护独立浏览器配置目录，Cookie 轮转过期时自动无头刷新。
+- **极简纯 HTTP 架构（Submit-then-Poll）**：零 `curl`、零第三方依赖，全程仅用 Node.js 原生 `fetch()`。提交任务 3 秒拿到路由坐标即断流，后续由云端权威快照（`hNvQHb`）单源轮询收割，彻底规避长连接 O(N²) 流量积压与断尾问题（26k 字长报告流量从 30 MB 降至 ~1 MB）。
+- **子智能体自收敛与云端真取消**：内置 `GOAL_STATUS` 与不可变根锚点追踪，自动等待并行子智能体与系统续写链完全收敛；`gemini_cancel` 调用官方 `stopGeneration` 接口直接停掉云端任务，即便跨窗口或 MCP 重启后依然生效。
+- **网页端双向接力 & 单账号无感续期**：每次调用返回 `webUrl`（也可把网页 `c_...` 会话传给 `sessionId` 继续推进）；原生 CDP 登录维护独立浏览器目录，Cookie 过期自动无头刷新。
 
 ## 订阅、可用模型与思考强度
 
@@ -30,13 +30,13 @@
 
 ## 通信与工作方式
 
-- **传输层（Submit-then-Poll）**：全程使用 Node.js 原生 `fetch()` 走同源 `gemini.google.com` 接口（默认 `remy` 模式，完整支持 Pro / Ultra 单轮、多轮续聊与深度思考）：
-  - **提交**：`executeSubscription` 拿到首帧路由坐标（`conversationId`、`rootRequestId`、`resumeToken`）后立即断流，不驻留冗余长连接；
-  - **收割**：通过 `batchexecute(hNvQHb)` 按不可变根锚点单源轮询云端权威状态，自动追踪系统续写链与并行子智能体收敛；
-  - **真取消**：`gemini_cancel` 会用持久化的 `resumeToken` 调用官方 `executeQuery(stopGeneration)` 接口直接中止云端生成，即便跨窗口或 MCP 重启后仍可生效。
-  - 代理支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（仅 `http://` 与 `https://`，不支持 `socks*://`）。
+全链路仅依赖 Node.js 原生 `fetch()` 访问同源 `gemini.google.com` 接口（固定走稳定性最高的 `remy` 模式，完整支持 Pro / Ultra 单轮、多轮续聊与深度思考）：
+
+- **提交（~3 秒 / ~3 KB）**：`executeSubscription` 拿到首帧路由坐标（`conversationId`、`rootRequestId`、`resumeToken`）后立即断流，不维持脆弱长连接；若首帧即含完整结果或阻断卡则 0 轮询直接返回。
+- **收割（单源真值）**：通过 `batchexecute(hNvQHb)` 按不可变根锚点退避轮询（`2s → 4s → 8s → 15s`，正文增长时自动切回 `2s` 降低尾延迟），自动追踪多子智能体卡片状态与系统自动续写链直至终态，落盘到 `outputs/<runId>.md`。
+- **真取消**：`gemini_cancel` 持持久化 `resumeToken` 调用官方 `executeQuery(stopGeneration)` 接口，真正中止云端生成并释放并发槽（跨窗口与 `owner-dead` 同样有效）。
 - **上下文投喂**：小体积文本与 `gitDiff` 自动内联（0 额外上传耗时）；大文本以及图片/PDF/音视频自动走 Google Scotty 上传并做 6 小时进程内去重缓存。
-- **断网与重启恢复**：云端作业在拿到路由坐标后即落盘；进程退出或重启后，调用 `gemini_wait` 即可用同一套 `hNvQHb` 轮询逻辑无缝接管并落盘到 `outputs/<runId>.md`。
+- **代理与重启恢复**：支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（仅 `http://` 与 `https://`，不支持 `socks*://`）；MCP 进程退出或重启后，调用 `gemini_wait` 即可用同一套 `hNvQHb` 轮询无缝接管未完成任务。
 
 ## 快速开始
 
@@ -93,7 +93,7 @@ gemini-run-mcp auth refresh
 | --- | --- | --- |
 | `gemini_run` | 启动新任务或续接会话（默认非阻塞立即返回） | `prompt`（必填）、`model`、`reasoningEffort`、`cwd`、`files`、`gitDiff`（`"working"` / `"staged"` / git ref / `{ mode: "ref", ref }`）、`sessionId`（`g_...` 或网页 `c_...`）、`label`、`waitMs` |
 | `gemini_wait` | 查进度、批量等待与收取正文（含 `outputPath`、`webUrl`、`actual`） | `targets`（`[{ sessionId, runId }]`）、`sessionIds`、`mode`（`"any"` \| `"all"`）、`waitMs`、`includeOutput`、`recent` |
-| `gemini_cancel` | 中止指定会话当前轮次并释放并发槽 | `sessionIds`（必填） |
+| `gemini_cancel` | 中止指定会话的本地轮询与云端生成并释放并发槽 | `sessionIds`（必填） |
 
 推荐工作流（0 轮询）：
 
@@ -125,7 +125,7 @@ npm test
 
 ## 致谢
 
-本项目对 Gemini Web（BG3）WebChannel、`batchexecute`（`hNvQHb` / `otAQ7b`）与 Scotty 上传协议的理解与细节校准深度受益于开源项目 [`xsser/agx`](https://github.com/xsser/agx) 的前期逆向与工程实践，特此致谢。
+本项目对 Gemini Web（BG3）GraphQL、`batchexecute`（`hNvQHb` / `otAQ7b`）与 Scotty 上传协议的理解与细节校准深度受益于开源项目 [`xsser/agx`](https://github.com/xsser/agx) 的前期逆向与工程实践，特此致谢。
 
 ## License
 

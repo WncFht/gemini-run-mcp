@@ -486,7 +486,7 @@ async function cancel(a) {
   const targets = snapshot(a.sessionIds);
   const auth = readAuth(store.dataDir);
   const stopPromises = new Map();
-  const stopTimeoutMs = Math.min(5000, Math.max(500, c.cancelWaitMs));
+  const stopTimeoutMs = Math.max(5000, c.cancelWaitMs);
   for (const s of targets.filter(s => s.status === 'running')) {
     store.requestAbort(s.sessionId, s.runId);
     workers.get(s.runId)?.controller.abort('cancel');

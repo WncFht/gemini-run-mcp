@@ -84,7 +84,14 @@ function abortableSleep(ms, signal) {
   });
 }
 
-async function refreshXsrfToken(auth, { origin = PROTO.origin, timeoutMs = 15_000, signal } = {}) {
+const xsrfCache = new Map();
+
+function xsrfCacheKey(auth, effOrigin) {
+  const acct = createHash('sha256').update(String(auth?.cookie || '')).digest('hex').slice(0, 16);
+  return `${effOrigin}:${acct}`;
+}
+
+async function refreshXsrfToken(auth, { origin = PROTO.origin, timeoutMs = 15_000, signal, prevXsrf = '' } = {}) {
   const effOrigin = String(origin).replace(/\/+$/, '');
   const { xsrfUrl } = buildRpcEndpoints(resolveRpcPrefix(auth), effOrigin);
   const reqSignal = signal
@@ -111,6 +118,7 @@ async function refreshXsrfToken(auth, { origin = PROTO.origin, timeoutMs = 15_00
     throw new AuthExpiredError(`XSRF refresh failed (HTTP ${res.status})`, { statusCode: res.status || 401 });
   }
   if (auth && typeof auth === 'object') auth.graphqlXsrf = tok;
+  if (auth?.cookie) xsrfCache.set(xsrfCacheKey(auth, effOrigin), { from: prevXsrf, token: tok });
   return tok;
 }
 
@@ -139,12 +147,14 @@ async function graphqlPost(url, body, auth, { extHeader = '', origin = PROTO.ori
       signal: reqSignal,
     });
   };
-  let xsrf = auth?.graphqlXsrf || '';
-  if (!xsrf) xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal });
+  const diskXsrf = auth?.graphqlXsrf || '';
+  const cached = auth?.cookie ? xsrfCache.get(xsrfCacheKey(auth, effOrigin)) : null;
+  let xsrf = cached && (!diskXsrf || cached.from === diskXsrf) ? cached.token : diskXsrf;
+  if (!xsrf) xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal, prevXsrf: diskXsrf });
   let res = await send(xsrf);
   if (res.status === 400) {
     try { await res.body?.cancel(); } catch { /* ignore */ }
-    xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal });
+    xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal, prevXsrf: diskXsrf });
     res = await send(xsrf);
   }
   if (res.status === 401 || res.status === 403) {
@@ -429,8 +439,10 @@ export async function pollTurn(
     }
     if (parsed.turn) {
       const t = parsed.turn;
+      const grew = t.text.length > lastText.length;
       lastTurn = t;
       if (t.text) lastText = t.text;
+      if (grew) backoff = minBackoff;
       const isTerminal = Boolean(t.completeFlag || t.candStatus === 2);
       const hasText = Boolean(t.text.trim());
       const finish = extra => ({
@@ -646,6 +658,7 @@ export async function scottyUpload(
     throw new Error(`Scotty upload init failed (HTTP ${initRes.status}).`);
   }
   const sessionUrl = initRes.headers.get('x-goog-upload-url') || initRes.headers.get('location') || '';
+  try { await initRes.body?.cancel(); } catch { /* ignore */ }
   const isLoopback = /^http:\/\/127\.0\.0\.1(?::\d+)?$/.test(effOrigin);
   if (!sessionUrl.startsWith('https://') && !(isLoopback && sessionUrl.startsWith(`${effOrigin}/`))) {
     throw new Error('Scotty upload init returned an invalid upload URL.');
