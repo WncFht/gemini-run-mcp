@@ -95,12 +95,17 @@ function createTunnelSocket(targetUrl, timeoutMs = 15000) {
     ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString('base64')}\r\n`
     : '';
 
+  const stripBrackets = h => h.replace(/^\[|\]$/g, '');
+  const sniOpt = h => {
+    const clean = stripBrackets(h);
+    return net.isIP(clean) ? {} : { servername: clean };
+  };
   return new Promise((resolve, reject) => {
     let settled = false;
     let tlsSock = null;
     const sock = proxyUrl.protocol === 'https:'
-      ? tls.connect({ host: proxyUrl.hostname, port: proxyPort, servername: proxyUrl.hostname })
-      : net.connect({ host: proxyUrl.hostname, port: proxyPort });
+      ? tls.connect({ host: stripBrackets(proxyUrl.hostname), port: proxyPort, ...sniOpt(proxyUrl.hostname) })
+      : net.connect({ host: stripBrackets(proxyUrl.hostname), port: proxyPort });
     let buf = Buffer.alloc(0);
     const fail = err => {
       if (settled) return;
@@ -133,7 +138,7 @@ function createTunnelSocket(targetUrl, timeoutMs = 15000) {
       }
       tlsSock = tls.connect({
         socket: sock,
-        servername: targetUrl.hostname,
+        ...sniOpt(targetUrl.hostname),
         ALPNProtocols: ['h2'],
       });
       tlsSock.once('secureConnect', () => {
@@ -762,15 +767,20 @@ export async function scottyUpload(
     ''
   ).trim();
   if (!blobId && finalText.trim()) {
+    const trimmed = finalText.trim();
     const ct = finalRes?.headers.get('content-type') || '';
-    if (/text\/html/i.test(ct) || /^\s*</.test(finalText)) {
+    if (/^\s*</.test(trimmed)) {
       throw new Error('Scotty upload returned HTML instead of a blobId.');
     }
     try {
-      const parsed = JSON.parse(finalText);
+      const parsed = JSON.parse(trimmed);
       blobId = String(parsed.blobId || parsed.scottyBlobId || parsed.blob_ref || parsed.blobRef || parsed.id || '').trim();
     } catch {
-      blobId = finalText.trim();
+      // Google Scotty UploadServer returns text/html for plain /contrib_service/... blob paths.
+      if (/text\/html/i.test(ct) && !/^\/[A-Za-z0-9._\-/]+$/.test(trimmed)) {
+        throw new Error('Scotty upload returned HTML instead of a blobId.');
+      }
+      blobId = trimmed;
     }
   }
   if (!blobId) throw new Error('Scotty upload completed without returning a blobId.');

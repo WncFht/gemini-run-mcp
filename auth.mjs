@@ -305,7 +305,7 @@ function httpGetLoopbackJson(port, path) {
   });
 }
 
-function filterGoogleCookies(rawCookies) {
+export function filterGoogleCookies(rawCookies) {
   const nowSec = Date.now() / 1000;
   const kept = [];
   for (const item of Array.isArray(rawCookies) ? rawCookies : []) {
