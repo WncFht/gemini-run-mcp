@@ -7,12 +7,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readAuth, refreshAuthSingleflight, runAuthCli } from './auth.mjs';
 import { prepareTurnContext } from './context.mjs';
 import { buildWebUrl, formatErrorCode, MODE_CATEGORY, resolveModelAndEffort } from './protocol.mjs';
-import { cloudSessionPattern, isOwnerDead, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
+import { cloudSessionPattern, isOwnerDead, isRouted, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
 import * as store from './store.mjs';
-import { AuthExpiredError, configureProxy, executeTurn, H2Pool, scottyUpload } from './transport.mjs';
+import { AuthExpiredError, configureProxy, executeTurn, scottyUpload, stopTurn } from './transport.mjs';
 
 const { config: c } = store;
-// Must run before any auth CLI command or outbound HTTP/2 / fetch call.
+// Must run before any auth CLI command or outbound fetch call.
 configureProxy(c.proxy);
 
 const sidSchema = { type: 'string', pattern: sessionIdPattern.source };
@@ -51,7 +51,7 @@ const tools = [
     includeOutput: { type: 'boolean', default: true },
     recent: { ...integer(0, 20, 0), description: 'When sessionIds is omitted, also include up to N recently finished sessions.' },
   }, [], { not: { anyOf: [{ required: ['targets', 'sessionIds'] }, { required: ['targets', 'recent'] }] } }),
-  tool('gemini_cancel', `Cancel active runs and wait up to ${c.cancelWaitMs} ms for finalization. Note: TYPE=terminate stops local streaming/polling and chat turns, but remy (agent) cloud tasks may still finish in the background; check the returned webUrl.`, {
+  tool('gemini_cancel', `Cancel active runs (stopping both local polling and the cloud Gemini generation via resumeToken) and wait up to ${c.cancelWaitMs} ms for finalization.`, {
     sessionIds: { ...idsSchema, minItems: 1 },
   }, ['sessionIds']),
 ];
@@ -110,7 +110,6 @@ function validate(value, schema, key) {
 }
 
 const errorResult = (code, error, details) => ({ ok: false, code, error, ...details });
-const pool = new H2Pool();
 const workers = new Map();
 const listeners = new Set();
 let closing = false;
@@ -153,7 +152,6 @@ async function tryRefreshAuth(prevUpdatedAt = 0) {
   return r?.refreshed && r.auth ? r.auth : null;
 }
 
-const isRouted = s => Boolean(s.conversationId && s.requestId);
 const authExpiredMsg = 'Gemini auth expired. Run `gemini-run-mcp auth login` or `auth refresh`.';
 
 function projectItem(s, includeOutput, budget) {
@@ -169,7 +167,6 @@ function projectItem(s, includeOutput, budget) {
     ...(['running', 'cancelling'].includes(s.status) ? { sinceUpdateSec: sinceUpdateSec(s.updatedAt) } : {}),
     ...(isOwnerDead(s) ? { ownerDead: true } : {}),
     durationMs: s.status === 'running' ? Math.max(0, Date.now() - s.startedAt) : s.durationMs,
-    ...(s.statusUpdates?.length ? { statusUpdates: s.statusUpdates } : {}),
     ...(s.thoughtHeaders?.length ? { thoughtHeaders: s.thoughtHeaders } : {}),
     ...(s.webUrl ? { webUrl: s.webUrl } : {}),
     ...(s.actual ? { actual: s.actual } : {}),
@@ -199,11 +196,13 @@ function createThrottledSaver(state) {
 
 function applyTurnFields(state, src, authuser) {
   if (src.conversationId) state.conversationId = src.conversationId;
+  if (src.rootRequestId && !state.rootRequestId) state.rootRequestId = src.rootRequestId;
   if (src.requestId) state.requestId = src.requestId;
   if (src.responseId) state.responseId = src.responseId;
+  if (src.resumeToken && !state.resumeToken) state.resumeToken = src.resumeToken;
+  if (src.clientTurnId && !state.clientTurnId) state.clientTurnId = src.clientTurnId;
   if (state.conversationId) state.webUrl = buildWebUrl(state.conversationId, authuser) || state.webUrl;
   if (src.actual) state.actual = src.actual;
-  if (src.statusUpdates?.length) state.statusUpdates = src.statusUpdates;
   if (src.thoughtHeaders?.length) state.thoughtHeaders = src.thoughtHeaders;
   if (src.blockingCard) state.blockingCard = src.blockingCard;
 }
@@ -227,26 +226,38 @@ function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeou
       for (;;) {
         const isTakeover = takeover || isRouted(state);
         const identifiers = isTakeover
-          ? { conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId }
+          ? {
+              conversationId: state.conversationId,
+              rootRequestId: state.rootRequestId || state.requestId,
+              requestId: state.requestId,
+              responseId: state.responseId,
+              resumeToken: state.resumeToken || '',
+              clientTurnId: state.clientTurnId || '',
+            }
           : (state.conversationId
             ? { conversationId: state.conversationId, ...(state.parentRequestId && state.parentResponseId ? { parentRequestId: state.parentRequestId, parentResponseId: state.parentResponseId } : {}) }
             : {});
         try {
-          const res = await executeTurn(pool, curAuth, {
-            prompt, modelSpec, featureMode: state.featureMode || c.featureMode || 'remy',
+          const res = await executeTurn(curAuth, {
+            prompt, modelSpec,
             identifiers, attachments, takeover: isTakeover,
             timeoutMs: Math.max(1000, deadlineMs - Date.now()),
             signal: controller.signal,
           }, {
-            onRouted: ({ conversationId, requestId }) => saveProgress({
-              conversationId, requestId, webUrl: buildWebUrl(conversationId, curAuth.authuser),
-              resumable: true, phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
+            onRouted: ({ conversationId, rootRequestId, requestId, resumeToken, clientTurnId }) => saveProgress({
+              conversationId,
+              rootRequestId: state.rootRequestId || rootRequestId || requestId,
+              requestId,
+              ...(resumeToken ? { resumeToken } : {}),
+              ...(clientTurnId ? { clientTurnId } : {}),
+              webUrl: buildWebUrl(conversationId, curAuth.authuser),
+              resumable: true,
+              phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
             }, true),
             onProgress: p => saveProgress({
               ...(p.phase ? { phase: p.phase } : {}),
               ...(p.requestId ? { requestId: p.requestId } : {}),
               ...(p.responseId ? { responseId: p.responseId } : {}),
-              ...(p.statusUpdates?.length ? { statusUpdates: p.statusUpdates } : {}),
               ...(p.thoughtHeaders?.length ? { thoughtHeaders: p.thoughtHeaders } : {}),
               outputChars: p.outputChars ?? state.outputChars,
               ...(p.textPreview ? { preview: p.textPreview } : {}),
@@ -255,17 +266,20 @@ function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeou
           if (res.text) latestText = res.text;
           applyTurnFields(state, res, curAuth.authuser);
           if (controller.signal.aborted || res.aborted) result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText };
+          else if (res.stopped || res.phase === 'STOPPED') result = { status: 'cancelled', error: 'Stopped on Gemini cloud.', fullText: latestText };
           else if (res.blockingCard) result = { status: 'needs_input', error: '', fullText: latestText };
           else if (res.errors?.length) {
             state.errorCode = formatErrorCode(res.errors[0]);
             result = { status: 'failed', error: res.errors[0].message || JSON.stringify(res.errors[0]).slice(0, 300), fullText: latestText };
+          } else if (res.rpcError) {
+            state.errorCode = res.errorCode || 'rpc_error';
+            result = { status: 'failed', error: `Gemini RPC error (${state.errorCode}).`, fullText: latestText };
           } else if (res.timedOut) {
             state.errorCode = 'timeout';
             result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
           } else if (res.phase === 'FAILED') result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
-          else if (res.phase === 'STOPPED') result = { status: 'cancelled', error: 'Gemini reported phase STOPPED.', fullText: latestText };
           else if (!latestText.trim()) {
-            state.errorCode = res.done || res.emptyResponse ? 'empty_response' : 'incomplete_stream';
+            state.errorCode = res.done || res.emptyResponse ? 'empty_response' : 'incomplete_turn';
             result = {
               status: 'failed',
               error: res.done || res.emptyResponse ? 'Gemini completed without returning any text.' : 'Turn ended before completion without output.',
@@ -294,7 +308,6 @@ function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeou
       result = { status: 'failed', error: err.message, fullText: latestText };
     }
     if (!closing) {
-      if (result.errorCode) state.errorCode = result.errorCode;
       for (let retryMs = 250; !closing; retryMs = Math.min(retryMs * 2, 5000)) {
         try { store.finish(state, result.status, result.error, result.fullText); break; }
         catch (err) { console.error('Retrying terminal commit', state.runId, err.message); await delay(retryMs); }
@@ -352,6 +365,7 @@ async function run(a, signal) {
       if (!store.session(sessionId)) return errorResult('not-found', 'Unknown session.', { sessionId });
       unlock = store.acquireSessionLock(sessionId);
       while (!unlock) {
+        signal?.throwIfAborted();
         const active = store.session(sessionId);
         if (active?.status === 'running') {
           const hint = isOwnerDead(active) && isRouted(active) ? ' Owner exited after routing; call gemini_wait to take over via hNvQHb.' : '';
@@ -401,14 +415,14 @@ async function run(a, signal) {
       : [prev?.parentRequestId || '', prev?.parentResponseId || ''];
     const runId = store.id('run'), now = Date.now(), convId = prev?.conversationId || seedConversationId || '';
     const state = {
-      sessionId, runId, conversationId: convId, requestId: '', responseId: '',
-      parentRequestId, parentResponseId,
+      sessionId, runId, conversationId: convId, rootRequestId: '', requestId: '', responseId: '',
+      parentRequestId, parentResponseId, resumeToken: '', clientTurnId: '',
       webUrl: convId ? buildWebUrl(convId, auth.authuser) : '', label: a.label ?? prev?.label ?? '',
       cwd, model: modelSpec.requestedModel, modelDisplay: modelSpec.modelDisplay,
       modeCategoryNum: modelSpec.modeCategoryNum, thinkingNum: modelSpec.thinkingNum,
-      reasoningEffort: modelSpec.effortKey, featureMode: c.featureMode || 'remy', timeoutMs,
+      reasoningEffort: modelSpec.effortKey, timeoutMs,
       status: 'running', phase: 'starting', ownerPid: process.pid, takeover: false,
-      statusUpdates: [], thoughtHeaders: [], outputChars: 0, totalChars: 0, preview: '',
+      thoughtHeaders: [], outputChars: 0, totalChars: 0, preview: '',
       outputPath: store.outputFile(runId), actual: null, blockingCard: null, error: '', errorCode: '',
       contextStats: ctx.stats, resumable: Boolean(convId), turnCount: (prev?.turnCount || 0) + 1,
       startedAt: now, updatedAt: now, finishedAt: null, durationMs: 0,
@@ -426,7 +440,7 @@ async function run(a, signal) {
     return {
       ok: true, status: 'running', sessionId, runId,
       ...(convId ? { conversationId: convId, webUrl: state.webUrl } : {}),
-      resolved: { model: modelSpec.modelDisplay, modeCategory: modelSpec.modeCategory, reasoningEffort: modelSpec.effortKey, featureMode: state.featureMode, timeoutMs, context: ctx.stats },
+      resolved: { model: modelSpec.modelDisplay, modeCategory: modelSpec.modeCategory, reasoningEffort: modelSpec.effortKey, timeoutMs, context: ctx.stats },
       slots: store.slotSummary(),
       next: 'Hang one background `gemini-run-wait --mode any <sessionId>:<runId> [...]` per batch and collect with gemini_wait({ targets, waitMs: 0 }), or call gemini_wait({ targets }).',
     };
@@ -470,15 +484,40 @@ async function collect(targets, mode, waitMs, includeOutput, recent, signal) {
 
 async function cancel(a) {
   const targets = snapshot(a.sessionIds);
+  const auth = readAuth(store.dataDir);
+  const stopPromises = new Map();
+  const stopTimeoutMs = Math.min(5000, Math.max(500, c.cancelWaitMs));
   for (const s of targets.filter(s => s.status === 'running')) {
     store.requestAbort(s.sessionId, s.runId);
     workers.get(s.runId)?.controller.abort('cancel');
+    if (s.resumeToken && auth?.cookie) {
+      stopPromises.set(
+        s.runId,
+        stopTurn(auth, s.resumeToken, { timeoutMs: stopTimeoutMs })
+          .then(r => Boolean(r.stopped))
+          .catch(() => false),
+      );
+    }
   }
   const deadline = performance.now() + c.cancelWaitMs;
   const items = await Promise.all(targets.map(async target => {
-    const { sessionId, runId, webUrl, featureMode } = target;
-    const base = status => ({ sessionId, ...(runId ? { runId } : {}), status, ...(webUrl ? { webUrl } : {}),
-      ...(featureMode === 'remy' && status !== 'not-found' && status !== 'already-terminal' ? { note: 'remy cloud tasks may still finish in the background; check webUrl.' } : {}) });
+    const { sessionId, runId, webUrl } = target;
+    const resolveCloudStopped = async () => {
+      if (!stopPromises.has(runId)) return {};
+      const rem = Math.max(0, deadline - performance.now());
+      const settled = await Promise.race([
+        stopPromises.get(runId),
+        rem > 0 ? delay(rem).then(() => undefined) : Promise.resolve(undefined),
+      ]);
+      return settled === undefined ? {} : { cloudStopped: settled };
+    };
+    const base = async status => ({
+      sessionId,
+      ...(runId ? { runId } : {}),
+      status,
+      ...(webUrl ? { webUrl } : {}),
+      ...(status !== 'not-found' && status !== 'already-terminal' ? await resolveCloudStopped() : {}),
+    });
     if (!runId) return base('not-found');
     if (target.status !== 'running') return base('already-terminal');
     for (;;) {
@@ -488,7 +527,10 @@ async function cancel(a) {
         if (unlock) {
           try {
             const fresh = store.session(sessionId);
-            if (fresh?.runId === runId && fresh.status === 'running') { store.finish(fresh, 'cancelled', 'Cancelled by user (owner was offline).', fresh.preview || ''); return base('cancelled'); }
+            if (fresh?.runId === runId && fresh.status === 'running') {
+              store.finish(fresh, 'cancelled', 'Cancelled by user (owner was offline).', fresh.preview || '');
+              return base('cancelled');
+            }
           } finally { unlock(); }
         }
       }
@@ -498,7 +540,7 @@ async function cancel(a) {
         if (unlock) { unlock(); return base(s.status === 'cancelled' ? 'cancelled' : 'already-terminal'); }
       }
       const left = deadline - performance.now();
-      if (left <= 0) return { ...base('cancelling'), sinceUpdateSec: sinceUpdateSec(s?.updatedAt) };
+      if (left <= 0) return { ...(await base('cancelling')), sinceUpdateSec: sinceUpdateSec(s?.updatedAt) };
       await tick(left);
     }
   }));
@@ -574,7 +616,7 @@ function startMcpServer() {
       clearInterval(w.abortPollTimer);
       const s = w.state;
       if (isRouted(s)) {
-        // Never send TYPE=terminate on shutdown; clear ownerPid so next gemini_wait resumes via hNvQHb.
+        // Never stop cloud generation on shutdown; clear ownerPid so next gemini_wait resumes via hNvQHb.
         s.ownerPid = null; s.updatedAt = Date.now(); s.durationMs = s.updatedAt - s.startedAt;
         try { store.save(s); } catch { /* best effort */ }
       } else {
@@ -585,7 +627,6 @@ function startMcpServer() {
       try { w.unlock?.(); } catch { /* ignore */ }
     }
     workers.clear();
-    pool.closeAll({ force: true });
     wake();
   }
   lines.on('close', shutdown); output.on('error', shutdown);

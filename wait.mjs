@@ -2,7 +2,7 @@
 import { watch, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { assertReadableSessionsDir, defaultDataDir, isOwnerDead, readJsonIfExists,
+import { assertReadableSessionsDir, defaultDataDir, isOwnerDead, isRouted, readJsonIfExists,
   readRunReadOnly, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
 
 const help = `Usage: gemini-run-wait [options] <sessionId>:<runId> [...]
@@ -57,7 +57,7 @@ function snapshot(dir, targets) {
         ...(state.errorCode ? { errorCode: state.errorCode } : {}) });
     } else if (isOwnerDead(state)) {
       ownerDead.push({ ...target, status: state.status, phase: state.phase,
-        routed: Boolean(state.conversationId && state.requestId), sinceUpdateSec: sinceUpdateSec(state.updatedAt) });
+        routed: isRouted(state), sinceUpdateSec: sinceUpdateSec(state.updatedAt) });
     } else {
       pending.push({ ...target, status: state.status, phase: state.phase, sinceUpdateSec: sinceUpdateSec(state.updatedAt) });
     }

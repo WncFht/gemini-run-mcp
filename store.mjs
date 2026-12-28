@@ -3,15 +3,14 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync,
   readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { acquireFileLock, atomicWriteJson } from './auth.mjs';
-import { defaultDataDir, isOwnerDead, isPidAlive, readJsonIfExists as read } from './run-reader.mjs';
-export { assertReadableSessionsDir, isOwnerDead, isPidAlive, readRunReadOnly, TERMINAL_STATUSES } from './run-reader.mjs';
+import { defaultDataDir, isOwnerDead, isPidAlive, isRouted, readJsonIfExists as read } from './run-reader.mjs';
+export { assertReadableSessionsDir, isOwnerDead, isPidAlive, isRouted, readRunReadOnly, TERMINAL_STATUSES } from './run-reader.mjs';
 
 const defaults = {
   dataDir: '',
   proxy: '',
   defaultModel: 'auto',
   defaultReasoningEffort: 'high',
-  featureMode: 'remy',
   maxConcurrent: 3,
   defaultWaitMs: 120000,
   maxWaitMs: 150000,
@@ -148,15 +147,14 @@ export function recover(state, expectedRunId = state?.runId) {
   if (!state || state.status !== 'running') return state;
   if (expectedRunId && state.runId !== expectedRunId) return state;
   if (!isOwnerDead(state)) return state;
-  if (state.conversationId && state.requestId) return state;
+  if (isRouted(state)) return state;
   return finish(state, 'stale', 'Owner exited before turn was routed to Gemini.', state.preview || '');
 }
 
 export function current(sid, rid) {
   let state = session(sid);
   if (state?.status === 'running' && (!rid || state.runId === rid) && isOwnerDead(state)) {
-    const routed = Boolean(state.conversationId && state.requestId);
-    if (!routed) {
+    if (!isRouted(state)) {
       const unlock = acquireSessionLock(sid);
       if (unlock) {
         try { state = recover(session(sid), rid || state.runId); }

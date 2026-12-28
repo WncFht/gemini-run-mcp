@@ -3,7 +3,6 @@
   "proxy": "",
   "defaultModel": "auto",
   "defaultReasoningEffort": "high",
-  "featureMode": "remy",
   "maxConcurrent": 3,
   "defaultWaitMs": 120000,
   "maxWaitMs": 150000,

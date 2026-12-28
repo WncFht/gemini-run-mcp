@@ -1,15 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 
 // Single volatile protocol constants table.
 export const PROTO = {
   origin: 'https://gemini.google.com',
-  paHost: 'https://geminiweb-pa.clients6.google.com',
   rpcPrefix: '/_/BardChatUi',
   defaultBl: 'boq_gemini-web-uiserver_20261120.16_p0',
-  gqlStreamPath: '/v1/executeGraphqlStream',
   gqlSignature: '2//jkyLeqbh5nmFyM/1TSaWdaQv9jYNtCq858xN60Xi+M=',
-  gqlOperation: 'graphqlSubscriptionChatTransportSubscription',
+  gqlStopSignature: '2/JhL8GIbdRGuC0vQBPDR5QO8bf0j8tbEVB0TOzsiOOFU=',
   capabilities: [4, 33, 22, 6, 16, 19, 20, 38],
   uploadUrl: 'https://push.clients6.google.com/upload/',
   uploadFeed: 'feeds/mcudyrk2a4khkz',
@@ -29,6 +27,15 @@ export const PROTO = {
     'HANDED_OFF',
     'REQUIRES_CLIENT_ACTION',
   ]),
+};
+
+// Official GOAL_STATUS enum from Gemini Web frontend bundle.
+export const GOAL_STATUS = {
+  UNSPECIFIED: 0,
+  DONE: 1,
+  BLOCKED: 2,
+  FAILED: 3,
+  RUNNING: 4,
 };
 
 export const MODE_CATEGORY = {
@@ -80,11 +87,6 @@ const THINKING_RANK = { 0: 0, 1: 1, 4: 2, 2: 3 };
 const CATEGORY_RANK = { 4: 0, 6: 1, 1: 2, 5: 3, 2: 4, 3: 5, 7: 6, 8: 7 };
 const FALLBACK_MODEL_CATEGORY = { carbon: 'ultra', neon: 'pro', helium: 'fast' };
 
-export const FEATURE_MODE = {
-  remy: 'FEATURE_MODE_REMY',
-  chat: '',
-};
-
 export const AUTH_ERROR_CODES = new Set([
   '1061', '7', '16', '401', '403', 'UNAUTHENTICATED', 'PERMISSION_DENIED',
 ]);
@@ -109,36 +111,16 @@ export const pb = (field, data) => {
 export const ps = (field, text) => pb(field, Buffer.from(String(text), 'utf8'));
 export const pp = (field, values) => pb(field, Buffer.concat(values.map(encodeVarint)));
 
-export function parseCookieString(cookieStr) {
-  const jar = {};
-  for (const part of String(cookieStr || '').split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const k = part.slice(0, idx).trim();
-    const v = part.slice(idx + 1).trim();
-    if (k && v) jar[k] = v;
-  }
-  return jar;
-}
-
-export function sapisidHash(cookiesOrStr, origin = PROTO.origin) {
-  const c = typeof cookiesOrStr === 'string' ? parseCookieString(cookiesOrStr) : (cookiesOrStr || {});
-  const effOrigin = String(origin || PROTO.origin).replace(/\/+$/, '');
-  const ts = Math.floor(Date.now() / 1000);
-  const s0 = c.SAPISID || c['__Secure-3PAPISID'] || '';
-  const sign = (prefix, val) =>
-    `${prefix} ${ts}_${createHash('sha1').update(`${ts} ${val} ${effOrigin}`).digest('hex')}`;
-  const parts = [];
-  if (s0) parts.push(sign('SAPISIDHASH', s0));
-  if (c['__Secure-1PAPISID']) parts.push(sign('SAPISID1PHASH', c['__Secure-1PAPISID']));
-  if (c['__Secure-3PAPISID']) parts.push(sign('SAPISID3PHASH', c['__Secure-3PAPISID']));
-  return parts.join(' ');
-}
-
 export function normalizeRpcPrefix(raw) {
   const s = String(raw || '').trim().replace(/\/+$/, '');
   const idx = s.indexOf('/_/BardChatUi');
   return s.startsWith('/') && idx >= 0 ? `${s.slice(0, idx)}/_/BardChatUi` : PROTO.rpcPrefix;
+}
+
+export function resolveRpcPrefix(auth) {
+  const au = String(auth?.authuser || '0').trim() || '0';
+  const fallback = /^\d+$/.test(au) && au !== '0' ? `/u/${au}${PROTO.rpcPrefix}` : PROTO.rpcPrefix;
+  return normalizeRpcPrefix(auth?.rpcPrefix || fallback);
 }
 
 export function buildAgentSourcePath(authuser = '0', pagePath = '/agent') {
@@ -160,9 +142,12 @@ export function buildWebUrl(conversationId, authuser = '0', origin = PROTO.origi
 export function buildRpcEndpoints(rpcPrefix = PROTO.rpcPrefix, origin = PROTO.origin) {
   const base = String(origin || PROTO.origin).replace(/\/+$/, '');
   const prefix = normalizeRpcPrefix(rpcPrefix);
+  const gqlBase = `${base}${prefix}/graphql/schemas/GEMINI_WEB_GRAPHQL`;
   return {
     xsrfUrl: `${base}${prefix}/graphql/xsrfToken`,
     batchexecuteUrl: `${base}${prefix}/data/batchexecute`,
+    gqlSubscribeUrl: `${gqlBase}/executeSubscription`,
+    gqlQueryUrl: `${gqlBase}/executeQuery`,
   };
 }
 
@@ -175,10 +160,7 @@ export async function batchexecutePost(
   const effOrigin = String(origin || PROTO.origin).replace(/\/+$/, '');
   const authuser = String(auth?.authuser || '0').trim() || '0';
   const sourcePath = buildAgentSourcePath(authuser, '/agent');
-  const defaultPrefix = /^\d+$/.test(authuser) && authuser !== '0'
-    ? `/u/${authuser}${PROTO.rpcPrefix}`
-    : PROTO.rpcPrefix;
-  const { batchexecuteUrl } = buildRpcEndpoints(auth?.rpcPrefix || defaultPrefix, effOrigin);
+  const { batchexecuteUrl } = buildRpcEndpoints(resolveRpcPrefix(auth), effOrigin);
   const reqid = String((Date.now() % 900000) + 100000);
   let url = `${batchexecuteUrl}?rpcids=${encodeURIComponent(rpcId)}&source-path=${encodeURIComponent(sourcePath)}&bl=${encodeURIComponent(auth?.bl || PROTO.defaultBl)}&hl=en-US&_reqid=${reqid}&rt=c`;
   if (auth?.fSid) url += `&f.sid=${encodeURIComponent(auth.fSid)}`;
@@ -213,9 +195,8 @@ export function stripXssiPrefix(text) {
   return nl === -1 ? '' : s.slice(nl + 1);
 }
 
-export function buildExtHeaders({
+export function buildExtHeader({
   bl = PROTO.defaultBl,
-  turnId,
   locale = 'en-US',
   timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   modeCategoryNum = 1,
@@ -228,19 +209,14 @@ export function buildExtHeaders({
   if (modeCategoryNum > 0) parts.push(pv(15, modeCategoryNum));
   if (thinkingLevelNum > 0) parts.push(pv(16, thinkingLevelNum));
   parts.push(ps(17, randomUUID()), pb(18, ps(1, bl)), ps(28, timezone));
-  return {
-    'x-goog-ext-525001261-bin': Buffer.concat(parts).toString('base64'),
-    'x-goog-ext-73010989-bin': pv(1, 0).toString('base64'),
-    'x-goog-ext-525005358-bin': Buffer.concat([ps(1, turnId || randomUUID()), pv(2, 1)]).toString('base64'),
-    'x-goog-ext-73010990-bin': Buffer.concat([pv(1, 0), pv(2, 0), pv(3, 0)]).toString('base64'),
-  };
+  return Buffer.concat(parts).toString('base64');
 }
 
 export function resolveModelAndEffort(requestedModel = 'auto', requestedEffort = 'high', availableModels = []) {
   const effKey = String(requestedEffort || 'auto').trim().toLowerCase();
-  const thinkingNum = effKey in THINKING_LEVEL
+  const thinkingNum = Object.hasOwn(THINKING_LEVEL, effKey)
     ? THINKING_LEVEL[effKey]
-    : (effKey.toUpperCase() in THINKING_LEVEL_ENUM_TO_INT ? THINKING_LEVEL_ENUM_TO_INT[effKey.toUpperCase()] : null);
+    : (Object.hasOwn(THINKING_LEVEL_ENUM_TO_INT, effKey.toUpperCase()) ? THINKING_LEVEL_ENUM_TO_INT[effKey.toUpperCase()] : null);
   if (thinkingNum === null) {
     throw new Error(`Unsupported reasoningEffort "${requestedEffort}". Use: auto, low, medium, high.`);
   }
@@ -271,8 +247,10 @@ export function resolveModelAndEffort(requestedModel = 'auto', requestedEffort =
     return make(cat, id, rec?.displayName || id);
   }
   if (!raw || lower === 'auto') {
-    const rec = pickByCat(MODE_CATEGORY.auto);
-    return make(MODE_CATEGORY.auto, rec?.id || '', rec?.displayName || 'Auto');
+    const exactAuto = models.find(m => m?.displayName && norm(m.displayName) === 'auto');
+    const rec = exactAuto || pickByCat(MODE_CATEGORY.auto);
+    const cat = rec?.modeCategoryNum ?? MODE_CATEGORY_ENUM_TO_INT[rec?.modeCategory] ?? MODE_CATEGORY.auto;
+    return make(cat, rec?.id || '', rec?.displayName || 'Auto');
   }
   const exact = models.filter(m => m?.displayName && norm(m.displayName) === norm(raw));
   if (exact.length === 1) {
@@ -287,14 +265,14 @@ export function resolveModelAndEffort(requestedModel = 'auto', requestedEffort =
     const m = token[0];
     return make(m.modeCategoryNum ?? MODE_CATEGORY_ENUM_TO_INT[m.modeCategory] ?? 0, m.id || '', m.displayName);
   }
-  const catAlias = lower in MODE_CATEGORY ? lower : FALLBACK_MODEL_CATEGORY[lower];
+  const catAlias = Object.hasOwn(MODE_CATEGORY, lower) ? lower : (Object.hasOwn(FALLBACK_MODEL_CATEGORY, lower) ? FALLBACK_MODEL_CATEGORY[lower] : null);
   if (catAlias) {
     const catNum = MODE_CATEGORY[catAlias];
     const rec = pickByCat(catNum);
     return make(catNum, rec?.id || '', rec?.displayName || catAlias);
   }
   const upper = raw.toUpperCase().replace(/[\s-]+/g, '_');
-  if (upper in MODE_CATEGORY_ENUM_TO_INT) {
+  if (Object.hasOwn(MODE_CATEGORY_ENUM_TO_INT, upper)) {
     const catNum = MODE_CATEGORY_ENUM_TO_INT[upper];
     const rec = pickByCat(catNum);
     return make(catNum, rec?.id || '', rec?.displayName || upper);
@@ -303,20 +281,14 @@ export function resolveModelAndEffort(requestedModel = 'auto', requestedEffort =
   throw new Error(`Unknown model "${raw}".${names ? ` Available: ${names}` : ''} Or pass auto / 16-hex modeId.`);
 }
 
-export function buildWebChannelPayloads({
+export function buildSubscribeBody({
   prompt,
   turnId = randomUUID(),
   auth,
   modelSpec,
-  featureMode = 'remy',
   identifiers = {},
   attachments = [],
-  locale = auth?.locale || 'en-US',
-  timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-  origin = PROTO.origin,
 }) {
-  const fmKey = featureMode in FEATURE_MODE ? featureMode : 'remy';
-  const featureEnum = FEATURE_MODE[fmKey];
   const ids = {};
   if (identifiers.conversationId) {
     ids.conversationId = identifiers.conversationId;
@@ -332,144 +304,60 @@ export function buildWebChannelPayloads({
     enableTokenStreaming: true,
     disableQuiz: false,
     clientCapabilities: ['MULTI_MODE_PICKER'],
-    isAgentChat: Boolean(featureEnum),
+    isAgentChat: true,
+    userSelectedFeatureMode: 'FEATURE_MODE_REMY',
     clientTurnId: turnId,
     identifiers: ids,
   };
-  if (featureEnum) reqObj.userSelectedFeatureMode = featureEnum;
   if (modelSpec.modeId) reqObj.requestedModeId = modelSpec.modeId;
   if (modelSpec.modeCategoryNum > 0) reqObj.requestedModeCategory = modelSpec.modeCategory;
   if (modelSpec.thinkingNum > 0) reqObj.requestedThinkingLevel = modelSpec.thinkingLevel;
 
-  const variables = {
-    input: { request: reqObj, clientTurnId: turnId },
-    turnConnections: [],
-    sidebarConnections: [],
-    isAgentDirectMessage: false,
-  };
-  const clientMetadata = { locale, requestSource: 'SOURCE_UNSPECIFIED', turnId };
-  if (modelSpec.modeId) clientMetadata.modeId = modelSpec.modeId;
-
-  const req0 = JSON.stringify({
-    sessionRequest: {
-      initialRequest: {
-        clientSessionTimeUsec: '0',
-        clientMetadata,
-        sessionStart: {
-          bard: { requestTemplate: reqObj, interactionMode: 'BARD_INTERACTION_MODE_CLASSIC' },
-        },
-      },
-    },
-  });
-  const req1 = JSON.stringify({
-    start: {
-      subscriptionId: '1',
-      persistedQueryId: auth?.gqlSignature || PROTO.gqlSignature,
-      operationName: PROTO.gqlOperation,
-      variablesJson: JSON.stringify(variables),
-    },
-  });
-  const authuser = String(auth?.authuser || '0');
-  const authLines = [];
-  const sap = sapisidHash(auth?.cookie || '', origin);
-  if (sap) authLines.push(`Authorization:${sap}`);
-  authLines.push(
-    `X-Goog-AuthUser:${authuser}`,
-    `X-Goog-Api-Key:${auth?.apiKey || ''}`,
-    'X-Client-Protocol:webchannel',
-  );
-  if (auth?.serverToken) authLines.push(`X-Server-Token:${auth.serverToken}`);
-  const extHeaders = buildExtHeaders({
-    bl: auth?.bl || PROTO.defaultBl,
-    turnId,
-    locale,
-    timezone,
-    modeCategoryNum: modelSpec.modeCategoryNum,
-    thinkingLevelNum: modelSpec.thinkingNum,
-    modeId: modelSpec.modeId,
-  });
-  const initLines = [
-    ...authLines,
-    'X-WebChannel-Content-Type:application/json',
-    ...Object.entries(extHeaders).map(([k, v]) => `${k}:${v}`),
-  ];
-  const encodeHdrs = lines => encodeURIComponent(lines.map(l => `${l}\r\n`).join(''));
   return {
     turnId,
-    authuserQs: authuser !== '0' ? `&authuser=${encodeURIComponent(authuser)}` : '',
-    encodedAuthHeaders: encodeHdrs(authLines),
-    encodedInitHeaders: encodeHdrs(initLines),
-    forwardBody:
-      `count=2&ofs=0&req0___data__=${encodeURIComponent(req0)}&req1___data__=${encodeURIComponent(req1)}`,
+    body: JSON.stringify({
+      querySignature: PROTO.gqlSignature,
+      variables: {
+        input: { request: reqObj, clientTurnId: turnId },
+        turnConnections: [],
+        sidebarConnections: [],
+        isAgentDirectMessage: false,
+      },
+    }),
   };
 }
 
-function classifyWebChannelFrame(frame) {
-  const out = [];
-  if (!Array.isArray(frame)) return out;
-  for (const entry of frame) {
-    if (!Array.isArray(entry) || entry.length < 2) continue;
-    const aid = typeof entry[0] === 'number' ? entry[0] : undefined;
-    const payload = entry[1];
-    const tag = Array.isArray(payload) ? payload[0] : payload;
-    if (tag === 'noop' || tag === 'stop' || tag === 'close') {
-      out.push({ kind: tag, aid });
-      continue;
-    }
-    if (tag === 'c' && Array.isArray(payload)) {
-      const hb = typeof payload[5] === 'number' && payload[5] >= 100 ? payload[5] : null;
-      out.push({ kind: 'session', aid, sid: typeof payload[1] === 'string' ? payload[1] : '', heartbeatMs: hb });
-      continue;
-    }
-    if (!Array.isArray(payload)) continue;
-    for (const msg of payload) {
-      if (!msg || typeof msg !== 'object') continue;
-      if ('complete' in msg || msg.sessionResponse?.disconnectConfirmed != null) {
-        out.push({ kind: 'complete', aid, msg });
-      } else if (msg.sessionResponse?.reconnect != null) {
-        out.push({ kind: 'reconnect', aid, msg });
-      } else if (msg.stop != null) {
-        out.push({ kind: 'stop', aid, msg });
-      } else if (msg.close != null) {
-        out.push({ kind: 'close', aid, msg });
-      } else if (typeof msg.event?.payloadJson === 'string') {
-        try {
-          const event = JSON.parse(msg.event.payloadJson);
-          if (event && typeof event === 'object') out.push({ kind: 'event', aid, event });
-        } catch {
-          // Skip malformed event payloadJson.
-        }
-      }
-    }
-  }
-  return out;
-}
-
-export function createWebChannelFrameParser({ maxFrameBytes = 4 * 1024 * 1024 } = {}) {
+// Incremental parser for streaming JSON arrays of objects (`[{...},{...}]`) from executeSubscription.
+export function createJsonObjectStreamParser({ maxObjectBytes = 4 * 1024 * 1024 } = {}) {
   const decoder = new StringDecoder('utf8');
   let buf = '';
   let scan = null;
+  let skipping = null;
 
-  function scanArrayEnd(start) {
+  function stepState(st, startIdx) {
+    for (let i = startIdx; i < buf.length; i++) {
+      const ch = buf[i];
+      if (st.inStr) {
+        if (st.esc) st.esc = false;
+        else if (ch === '\\') st.esc = true;
+        else if (ch === '"') st.inStr = false;
+        continue;
+      }
+      if (ch === '"') st.inStr = true;
+      else if (ch === '{') st.depth++;
+      else if (ch === '}' && --st.depth === 0) return i + 1;
+    }
+    return -1;
+  }
+
+  function scanObjectEnd(start) {
     if (!scan || scan.start !== start) {
       scan = { start, idx: start, depth: 0, inStr: false, esc: false };
     }
-    for (let i = scan.idx; i < buf.length; i++) {
-      const ch = buf[i];
-      if (scan.inStr) {
-        if (scan.esc) scan.esc = false;
-        else if (ch === '\\') scan.esc = true;
-        else if (ch === '"') scan.inStr = false;
-        continue;
-      }
-      if (ch === '"') scan.inStr = true;
-      else if (ch === '[') scan.depth++;
-      else if (ch === ']') {
-        if (--scan.depth === 0) {
-          scan = null;
-          return i + 1;
-        }
-      }
+    const end = stepState(scan, scan.idx);
+    if (end !== -1) {
+      scan = null;
+      return end;
     }
     scan.idx = buf.length;
     return -1;
@@ -479,52 +367,43 @@ export function createWebChannelFrameParser({ maxFrameBytes = 4 * 1024 * 1024 } 
     const out = [];
     let pos = 0;
     while (pos < buf.length) {
-      while (pos < buf.length && ' \t\r\n'.includes(buf[pos])) pos++;
+      if (skipping) {
+        const end = stepState(skipping, pos);
+        if (end === -1) { pos = buf.length; break; }
+        skipping = null;
+        pos = end;
+        continue;
+      }
+      while (pos < buf.length && ' \t\r\n[,]'.includes(buf[pos])) pos++;
       if (pos >= buf.length) { scan = null; break; }
-      const ch = buf[pos];
-      if (ch >= '0' && ch <= '9') {
+      if (buf[pos] !== '{') {
         scan = null;
-        const nl = buf.indexOf('\n', pos);
-        if (nl === -1) {
-          if (!flush && buf.length - pos <= 32) break;
-          pos = buf.length;
-          break;
-        }
-        pos = nl + 1;
+        const nextBrace = buf.indexOf('{', pos);
+        if (nextBrace === -1) { pos = buf.length; break; }
+        pos = nextBrace;
         continue;
       }
-      if (ch !== '[') {
-        scan = null;
-        const nl = buf.indexOf('\n', pos);
-        if (nl === -1) {
-          if (!flush && Buffer.byteLength(buf.slice(pos), 'utf8') <= maxFrameBytes) break;
-          pos = buf.length;
-          break;
-        }
-        pos = nl + 1;
-        continue;
-      }
-      const end = scanArrayEnd(pos);
+      const end = scanObjectEnd(pos);
       if (end === -1) {
-        if (flush || Buffer.byteLength(buf.slice(pos), 'utf8') > maxFrameBytes) {
+        if (flush) {
           scan = null;
-          const nl = buf.indexOf('\n', pos);
-          pos = nl === -1 ? buf.length : nl + 1;
-          continue;
+          pos = buf.length;
+        } else if (Buffer.byteLength(buf.slice(pos), 'utf8') > maxObjectBytes) {
+          // Stay synchronized across chunks until the oversized object closes.
+          skipping = { depth: scan.depth, inStr: scan.inStr, esc: scan.esc };
+          scan = null;
+          pos = buf.length;
         }
         break;
       }
       const slice = buf.slice(pos, end);
-      if (Buffer.byteLength(slice, 'utf8') > maxFrameBytes) {
-        pos = end;
-        continue;
-      }
+      pos = end;
+      if (Buffer.byteLength(slice, 'utf8') > maxObjectBytes) continue;
       try {
-        out.push(...classifyWebChannelFrame(JSON.parse(slice)));
-        pos = end;
+        const obj = JSON.parse(slice);
+        if (obj && typeof obj === 'object') out.push(obj);
       } catch {
-        const nl = buf.indexOf('\n', pos);
-        pos = nl === -1 ? end : nl + 1;
+        // Skip malformed object.
       }
     }
     if (pos >= buf.length) {
@@ -537,7 +416,6 @@ export function createWebChannelFrameParser({ maxFrameBytes = 4 * 1024 * 1024 } 
         scan.idx -= pos;
       }
     }
-    if (!scan && Buffer.byteLength(buf, 'utf8') > maxFrameBytes) buf = '';
     return out;
   }
 
@@ -551,70 +429,6 @@ export function createWebChannelFrameParser({ maxFrameBytes = 4 * 1024 * 1024 } 
       return drain(true);
     },
   };
-}
-
-export function parseWebChannelHandshake(body) {
-  const parser = createWebChannelFrameParser();
-  const frames = [...parser.push(String(body || '')), ...parser.end()];
-  const session = frames.find(f => f.kind === 'session' && f.sid);
-  return {
-    sid: session?.sid || '',
-    heartbeatMs: session?.heartbeatMs ?? null,
-  };
-}
-
-const CANNED_PREFIX_RE =
-  /^\s*(?:I['\u2019]m having a hard time fulfilling your request\.\s*Can I help you with something else instead\?|I seem to be encountering an error\.\s*Can I try something else for you\?|I encountered an error doing what you asked\.\s*Could you try again\?(?:\s*I['\u2019]ll need your permission to turn on the Workspace app\.)?|I['\u2019]ll need your permission to turn on the Workspace app\.)\s*/i;
-
-function stripCannedPrefix(text) {
-  let cur = text;
-  let had = false;
-  while (CANNED_PREFIX_RE.test(cur)) {
-    had = true;
-    cur = cur.replace(CANNED_PREFIX_RE, '');
-  }
-  return [cur, had];
-}
-
-const AST_SKIP = new Set([
-  '__typename', 'id', 'sourceItemId', 'conversationId', 'requestId', 'responseId',
-  'clientTurnId', 'draftId', 'resumeToken', 'language', 'mimeType', 'url', 'uri', 'href',
-]);
-
-function extractAstText(node, parts, top = false) {
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      const before = parts.length;
-      extractAstText(item, parts, false);
-      if (top && parts.length > before && parts.at(-1) && !parts.at(-1).endsWith('\n')) parts.push('\n');
-    }
-    return;
-  }
-  if (!node || typeof node !== 'object') return;
-  for (const k of ['markdownResponse', 'markdown', 'displayText', 'code']) {
-    if (typeof node[k] === 'string' && node[k]) return void parts.push(node[k]);
-  }
-  if (typeof node.text === 'string' && node.text) return void parts.push(node.text);
-  if (node.text && typeof node.text === 'object') return extractAstText(node.text, parts, false);
-  for (const [k, v] of Object.entries(node)) {
-    if (!AST_SKIP.has(k) && v && typeof v === 'object') extractAstText(v, parts, false);
-  }
-}
-
-function collectStrings(node, keys, out, skipKeys) {
-  if (Array.isArray(node)) return void node.forEach(item => collectStrings(item, keys, out, skipKeys));
-  if (!node || typeof node !== 'object') return;
-  for (const k of keys) {
-    if (typeof node[k] === 'string') {
-      const s = node[k].trim();
-      if (s && !out.includes(s)) out.push(s);
-    }
-  }
-  for (const [k, v] of Object.entries(node)) {
-    if (k !== '__typename' && k !== 'id' && !skipKeys?.has(k) && v && typeof v === 'object') {
-      collectStrings(v, keys, out, skipKeys);
-    }
-  }
 }
 
 export function detectBlockingCard(node) {
@@ -683,9 +497,8 @@ export function extractFrameSnapshot(item) {
     conversationId: '',
     requestId: '',
     responseId: '',
+    resumeToken: '',
     text: '',
-    statusUpdates: [],
-    thoughtHeaders: [],
     modelAttributionName: '',
     resolvedModeCategory: '',
     thinkingLevel: '',
@@ -706,6 +519,7 @@ export function extractFrameSnapshot(item) {
   if (gen.error) pushErr(gen.error);
   if (typeof gen.conversationId === 'string' && gen.conversationId) snap.conversationId = gen.conversationId;
   if (typeof gen.requestId === 'string' && gen.requestId) snap.requestId = gen.requestId;
+  if (typeof gen.resumeToken === 'string' && gen.resumeToken) snap.resumeToken = gen.resumeToken;
   if (!snap.conversationId && gen.conversation) {
     snap.conversationId = gen.conversation.conversationId || gen.conversation.id || '';
   }
@@ -740,36 +554,6 @@ export function extractFrameSnapshot(item) {
     else if (typeof chosen.textResponse?.text === 'string' && chosen.textResponse.text.trim()) snap.text = chosen.textResponse.text;
     else if (typeof chosen.textResponse === 'string' && chosen.textResponse.trim()) snap.text = chosen.textResponse;
   }
-  if (!snap.text && Array.isArray(resp.selectedParsedResponse?.constrainedChildren)) {
-    const parts = [];
-    extractAstText(resp.selectedParsedResponse.constrainedChildren, parts, true);
-    const joined = parts.join('').trim();
-    if (joined) snap.text = joined;
-  }
-  if (snap.text) {
-    const [cleaned, had] = stripCannedPrefix(snap.text);
-    const isFinal = resp.finalResponse === true || PROTO.terminalPhases.has(snap.phase);
-    if (had) snap.text = cleaned.trim() ? cleaned.trimStart() : (isFinal ? snap.text : '');
-  }
-
-  const thKeys = ['thoughtHeader', 'thoughtToolHeader', 'toolThoughtHeader', 'header', 'title'];
-  for (const src of [chosen, resp]) {
-    if (!src) continue;
-    for (const k of ['thinkingState', 'thoughtSteps', 'thoughtBlocks', 'thoughts', 'structuredThought', 'structuredThoughtSteps']) {
-      if (src[k]) collectStrings(src[k], thKeys, snap.thoughtHeaders);
-    }
-  }
-  if (Array.isArray(resp.statusUpdateResponses)) {
-    const suKeys = ['displayMessage', 'statusMessage', 'toolName', 'message', 'text', 'title', 'label', 'summary'];
-    const suSkip = new Set(['remyModelThoughtSummary', 'modelThoughtSummary', 'emoji']);
-    for (const su of resp.statusUpdateResponses) {
-      if (!su || typeof su !== 'object') continue;
-      if (su.remyProcessingState?.remyModelThoughtSummary) {
-        collectStrings(su.remyProcessingState.remyModelThoughtSummary, [...thKeys, 'text'], snap.thoughtHeaders);
-      }
-      collectStrings(su, suKeys, snap.statusUpdates, suSkip);
-    }
-  }
   snap.blockingCard = detectBlockingCard(chosen) || detectBlockingCard(resp);
   return snap;
 }
@@ -793,6 +577,10 @@ export function parseBatchexecuteEntries(rawText) {
   return entries;
 }
 
+function compareTimestamp(a, b) {
+  return (a[0] - b[0]) || (a[1] - b[1]);
+}
+
 function decodeHnvqhbTurn(t) {
   if (!Array.isArray(t)) return null;
   const ids = Array.isArray(t[0]) ? t[0] : [];
@@ -803,17 +591,39 @@ function decodeHnvqhbTurn(t) {
   const cand = Array.isArray(cands[0]) && typeof cands[0][0] === 'string'
     ? cands[0]
     : (typeof cands[0] === 'string' ? cands : []);
-  const requestId = String(ids[1] || '');
-  const responseId = typeof cand[0] === 'string' ? cand[0] : '';
+  const subcards = [];
+  let hasBlockedGoal = false;
+  for (const item of Array.isArray(t3[4]) ? t3[4] : []) {
+    const s12 = item?.[12];
+    if (!Array.isArray(s12)) continue;
+    if (Array.isArray(s12[10])) {
+      for (const sc of s12[10]) {
+        if (!Array.isArray(sc)) continue;
+        subcards.push({
+          cid: typeof sc[1] === 'string' ? sc[1] : '',
+          status: typeof sc[2]?.[4]?.[0] === 'number' ? sc[2][4][0] : null,
+          isComplete: sc[2]?.[13] === true,
+        });
+      }
+    } else if (s12[4]?.[0] === GOAL_STATUS.BLOCKED) {
+      hasBlockedGoal = true;
+    }
+  }
+  const ts = Array.isArray(t[4]) ? [Number(t[4][0] || 0), Number(t[4][1] || 0)] : [0, 0];
   return {
     conversationId: String(ids[0] || ''),
-    requestId,
-    responseId,
+    requestId: String(ids[1] || ''),
+    responseId: typeof cand[0] === 'string' ? cand[0] : '',
     parentRequestId: String(parent[1] || ''),
+    clientTurnId: typeof t[15] === 'string' ? t[15] : '',
+    timestamp: ts,
     isSystemContinuation: Array.isArray(userPrompts) && userPrompts.length === 0,
     text: Array.isArray(cand[1]) && typeof cand[1][0] === 'string' ? cand[1][0] : '',
     candStatus: Array.isArray(cand[8]) && typeof cand[8][0] === 'number' ? cand[8][0] : null,
     completeFlag: t3[9] === true || t3[9] === 1,
+    stoppedFlag: t3[10] === true || t3[10] === 1,
+    subcards,
+    hasBlockedGoal,
     modelAttributionName: typeof t3[21] === 'string' ? t3[21] : '',
     modeCatNum: typeof t3[24] === 'number' ? t3[24] : null,
     thinkingNum: typeof t3[25] === 'number' ? t3[25] : null,
@@ -825,7 +635,10 @@ function decodeHnvqhbTurn(t) {
   };
 }
 
-export function parseHnvqhbResponse(rawText, { targetReqId = '', targetRespId = '' } = {}) {
+export function parseHnvqhbResponse(
+  rawText,
+  { rootReqId = '', targetReqId = '', targetRespId = '', clientTurnId = '' } = {},
+) {
   const raw = String(rawText || '');
   if (/^\s*</.test(raw)) {
     return { authExpired: true, turn: null, errorCode: 'login_html' };
@@ -861,36 +674,70 @@ export function parseHnvqhbResponse(rawText, { targetReqId = '', targetRespId = 
   if (!sawBatchFrame && !raw.trimStart().startsWith(")]}'") && raw.includes('accounts.google.com/ServiceLogin')) {
     return { authExpired: true, turn: null, errorCode: 'login_redirect' };
   }
-  if (!targetReqId && !targetRespId) return { authExpired: false, turn: null };
-  // hNvQHb returns newest-first; reverse to chronological order to follow system continuation chains.
+  const anchorReqId = rootReqId || targetReqId;
+  if (!anchorReqId && !targetRespId && !clientTurnId) return { authExpired: false, turn: null };
+
+  // hNvQHb returns newest-first; reverse to chronological order.
   const turns = rawTurns.map(decodeHnvqhbTurn).filter(Boolean).reverse();
-  const root = turns.find(
-    t => (targetRespId && t.responseId === targetRespId) || (targetReqId && t.requestId === targetReqId),
-  );
+  const root =
+    (anchorReqId && turns.find(t => t.requestId === anchorReqId)) ||
+    (targetRespId && turns.find(t => t.responseId === targetRespId)) ||
+    (clientTurnId && turns.find(t => t.clientTurnId === clientTurnId)) ||
+    null;
   if (!root) return { authExpired: false, turn: null };
 
+  // Walk immutable root -> system continuation chain; pick latest surviving sibling by timestamp.
   let cur = root;
-  let lastNonEmptyText = cur.text;
+  const subcardByCid = new Map();
+  const anonSubcards = [];
+  const mergeSubcards = list => {
+    for (const sc of list) {
+      if (sc.cid) subcardByCid.set(sc.cid, sc);
+      else anonSubcards.push(sc);
+    }
+  };
+  mergeSubcards(cur.subcards);
   const visited = new Set(cur.requestId ? [cur.requestId] : []);
   for (;;) {
-    const next = cur.requestId && turns.find(
+    if (!cur.requestId) break;
+    const children = turns.filter(
       t => t.isSystemContinuation && t.parentRequestId === cur.requestId && t.requestId && !visited.has(t.requestId),
     );
-    if (!next) break;
+    if (!children.length) break;
+    children.sort((a, b) => compareTimestamp(a.timestamp, b.timestamp));
+    const next = children.at(-1);
     visited.add(next.requestId);
     cur = next;
-    if (cur.text) lastNonEmptyText = cur.text;
+    mergeSubcards(cur.subcards);
   }
+
+  const subcards = [...subcardByCid.values(), ...anonSubcards];
+  const hasOpenSubcards = subcards.some(
+    sc => !sc.isComplete && sc.status !== GOAL_STATUS.DONE && sc.status !== GOAL_STATUS.FAILED,
+  );
+  const hasBlocked = Boolean(
+    cur.blockingCard ||
+      cur.hasBlockedGoal ||
+      subcards.some(sc => sc.status === GOAL_STATUS.BLOCKED),
+  );
+  const isStopped = Boolean(cur.stoppedFlag && !cur.text.trim());
 
   return {
     authExpired: false,
     turn: {
       conversationId: cur.conversationId,
+      rootRequestId: root.requestId,
       requestId: cur.requestId,
       responseId: cur.responseId,
-      text: cur.text || ((cur.completeFlag || cur.candStatus === 2) ? lastNonEmptyText : ''),
+      isRootTurn: cur.requestId === root.requestId,
+      text: cur.text,
       completeFlag: cur.completeFlag,
       candStatus: cur.candStatus,
+      isStopped,
+      hasSubcards: subcards.length > 0,
+      curHasSubcards: cur.subcards.length > 0,
+      hasOpenSubcards,
+      hasBlocked,
       thoughtHeaders: cur.thoughtHeaders,
       blockingCard: cur.blockingCard,
       modelAttributionName: cur.modelAttributionName,
@@ -913,8 +760,9 @@ export function computeActualAttribution(requested = {}, actual = {}) {
     : (requested.modeCatNum ?? null);
   const reqThinkNum = typeof requested.thinkingNum === 'number' ? requested.thinkingNum : null;
 
+  const isAutoRequested = reqCatNum === MODE_CATEGORY.auto || String(requested.requestedModel || '').trim().toLowerCase() === 'auto';
   const modelDowngraded =
-    reqCatNum > 0 && reqCatNum !== MODE_CATEGORY.auto &&
+    reqCatNum > 0 && !isAutoRequested &&
     actCatNum > 0 && (CATEGORY_RANK[actCatNum] ?? -1) < (CATEGORY_RANK[reqCatNum] ?? -1);
   const thinkingDowngraded =
     reqThinkNum > 0 && actThinkNum !== null &&

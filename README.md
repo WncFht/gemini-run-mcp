@@ -8,7 +8,7 @@
 
 - **非阻塞并发与 0 Token 唤醒**：`gemini_run` 默认立即返回 `(sessionId, runId)`；长思考任务在后台挂一条 `gemini-run-wait`，完成瞬间自动唤醒，不再浪费宿主模型的轮询配额。
 - **零抄写投喂本地文件与多模态**：直接传本地路径 `files`（代码、截图、PDF、音视频）和 `gitDiff`，由 MCP 服务端直读磁盘投喂，主模型无需把文件内容抄进上下文。
-- **原生 HTTP/2 通信与云端真值恢复**：零 `curl`、零第三方依赖，常驻 `node:http2` 多路复用并发；长任务断流或 MCP 重启后自动通过云端会话历史（`hNvQHb`）无损回捞结果，绝不丢任务。
+- **极简纯 HTTP 通信与云端真值收割**：零 `curl`、零第三方依赖，全程复用 Node.js 原生 `fetch()`（同源 GraphQL 提交任务拿到路由坐标即断流，随后由云端权威状态 `hNvQHb` 单源收割）；天然避免长连接流压积压，支持多子智能体自动续写链收敛，且 MCP 重启后无缝接管绝不丢任务。
 - **网页端双向接力**：每次调用返回对应的 `webUrl`（`gemini.google.com/app/...`），也可以把浏览器里聊到一半的 `c_...` 会话直接传给 `sessionId` 继续推进。
 - **单账号无感续期**：原生 WebSocket CDP 登录并维护独立浏览器配置目录，Cookie 轮转过期时自动无头刷新。
 
@@ -30,10 +30,13 @@
 
 ## 通信与工作方式
 
-- **传输层**：基于 Node.js 原生 `node:http2` 长连接跑 Gemini WebChannel v8，默认走 `remy` 模式（实测在 Pro 与 Ultra 账号的单轮及多轮续聊中均最稳定，且完整保留 `Carbon High` / `Neon High` 深度思考）。支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（仅 `http://` 与 `https://`，不支持 `socks*://`）。
+- **传输层（Submit-then-Poll）**：全程使用 Node.js 原生 `fetch()` 走同源 `gemini.google.com` 接口（默认 `remy` 模式，完整支持 Pro / Ultra 单轮、多轮续聊与深度思考）：
+  - **提交**：`executeSubscription` 拿到首帧路由坐标（`conversationId`、`rootRequestId`、`resumeToken`）后立即断流，不驻留冗余长连接；
+  - **收割**：通过 `batchexecute(hNvQHb)` 按不可变根锚点单源轮询云端权威状态，自动追踪系统续写链与并行子智能体收敛；
+  - **真取消**：`gemini_cancel` 会用持久化的 `resumeToken` 调用官方 `executeQuery(stopGeneration)` 接口直接中止云端生成，即便跨窗口或 MCP 重启后仍可生效。
+  - 代理支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（仅 `http://` 与 `https://`，不支持 `socks*://`）。
 - **上下文投喂**：小体积文本与 `gitDiff` 自动内联（0 额外上传耗时）；大文本以及图片/PDF/音视频自动走 Google Scotty 上传并做 6 小时进程内去重缓存。
-- **断流与重启恢复**：云端作业在拿到路由坐标后即持久化；遇到长思考中途断流、进程重启，自动切云端 `hNvQHb` 回捞完整正文并落盘到 `outputs/<runId>.md`。
-- **取消说明**：`gemini_cancel` 会立即中止本地接收、发送 `TYPE=terminate` 并释放并发槽；但 `remy` 模式下云端任务仍可能在后台跑完，可通过返回的 `webUrl` 查看。
+- **断网与重启恢复**：云端作业在拿到路由坐标后即落盘；进程退出或重启后，调用 `gemini_wait` 即可用同一套 `hNvQHb` 轮询逻辑无缝接管并落盘到 `outputs/<runId>.md`。
 
 ## 快速开始
 

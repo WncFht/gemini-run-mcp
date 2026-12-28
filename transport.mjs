@@ -1,19 +1,19 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
-import http2 from 'node:http2';
-import net from 'node:net';
-import tls from 'node:tls';
 import {
-  PROTO,
   AUTH_ERROR_CODES,
+  PROTO,
   batchexecutePost,
-  buildWebChannelPayloads,
+  buildAgentPageUrl,
+  buildExtHeader,
+  buildRpcEndpoints,
+  buildSubscribeBody,
   computeActualAttribution,
-  createWebChannelFrameParser,
+  createJsonObjectStreamParser,
   extractFrameSnapshot,
   formatErrorCode,
   parseHnvqhbResponse,
-  parseWebChannelHandshake,
+  resolveRpcPrefix,
 } from './protocol.mjs';
 
 export class AuthExpiredError extends Error {
@@ -55,7 +55,7 @@ export function configureProxy(proxyUrl = '') {
   }
   proxyState = { proxy: raw, noProxy };
   if (raw) {
-    // Node 24+ requires snake_case / UPPER_SNAKE_CASE keys.
+    // Node 24+ global fetch/http proxy requires snake_case / UPPER_SNAKE_CASE keys.
     resetGlobalProxy = http.setGlobalProxyFromEnv({
       http_proxy: raw,
       https_proxy: raw,
@@ -66,197 +66,6 @@ export function configureProxy(proxyUrl = '') {
     });
   }
   return { ...proxyState };
-}
-
-function shouldBypassProxy(hostname, noProxy) {
-  if (!noProxy) return false;
-  const normHost = s => {
-    const low = String(s || '').trim().toLowerCase();
-    const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(low);
-    if (bracketed) return bracketed[1];
-    return low.split(':').length === 2 ? low.replace(/:\d+$/, '') : low;
-  };
-  const host = normHost(hostname);
-  for (const raw of noProxy.split(',')) {
-    const pat = normHost(raw);
-    if (!pat) continue;
-    if (pat === '*') return true;
-    const clean = pat.replace(/^\./, '');
-    if (host === clean || host.endsWith(`.${clean}`)) return true;
-  }
-  return false;
-}
-
-function createTunnelSocket(targetUrl, timeoutMs = 15000) {
-  const proxyUrl = new URL(proxyState.proxy);
-  const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
-  const targetPort = Number(targetUrl.port) || 443;
-  const authority = `${targetUrl.hostname}:${targetPort}`;
-  const authHeader = proxyUrl.username || proxyUrl.password
-    ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString('base64')}\r\n`
-    : '';
-
-  const stripBrackets = h => h.replace(/^\[|\]$/g, '');
-  const sniOpt = h => {
-    const clean = stripBrackets(h);
-    return net.isIP(clean) ? {} : { servername: clean };
-  };
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let tlsSock = null;
-    const sock = proxyUrl.protocol === 'https:'
-      ? tls.connect({ host: stripBrackets(proxyUrl.hostname), port: proxyPort, ...sniOpt(proxyUrl.hostname) })
-      : net.connect({ host: stripBrackets(proxyUrl.hostname), port: proxyPort });
-    let buf = Buffer.alloc(0);
-    const fail = err => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      sock.off('close', onClose);
-      sock.off('data', onData);
-      sock.off('error', fail);
-      tlsSock?.destroy();
-      sock.destroy();
-      reject(err);
-    };
-    const timer = setTimeout(() => fail(new Error(`Proxy CONNECT/TLS timeout to ${authority}`)), timeoutMs);
-    const onClose = () => fail(new Error(`Proxy closed connection during CONNECT to ${authority}`));
-    sock.once('error', fail);
-    sock.once('close', onClose);
-    const onData = chunk => {
-      buf = Buffer.concat([buf, chunk]);
-      const idx = buf.indexOf('\r\n\r\n');
-      if (idx === -1) {
-        if (buf.length > 16384) fail(new Error('Proxy CONNECT response header too large.'));
-        return;
-      }
-      sock.off('data', onData);
-      sock.off('error', fail);
-      sock.off('close', onClose);
-      const statusLine = buf.subarray(0, idx).toString('latin1').split('\r\n')[0] || '';
-      if (!/^HTTP\/1\.[01]\s+200\b/.test(statusLine)) {
-        return fail(new Error(`Proxy CONNECT failed for ${authority}: ${statusLine}`));
-      }
-      tlsSock = tls.connect({
-        socket: sock,
-        ...sniOpt(targetUrl.hostname),
-        ALPNProtocols: ['h2'],
-      });
-      tlsSock.once('secureConnect', () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        tlsSock.off('error', fail);
-        resolve(tlsSock);
-      });
-      tlsSock.once('error', fail);
-    };
-    sock.on('data', onData);
-    sock.once(proxyUrl.protocol === 'https:' ? 'secureConnect' : 'connect', () => {
-      sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${authHeader}\r\n`);
-    });
-  });
-}
-
-export class H2Pool {
-  constructor() {
-    this.entries = new Map();
-    this.pending = new Map();
-    this.draining = new Set();
-    this.closed = false;
-  }
-
-  async _open(origin) {
-    if (this.closed) throw new Error('H2Pool is closed.');
-    const u = new URL(origin);
-    const useProxy = Boolean(proxyState.proxy) && u.protocol === 'https:' && !shouldBypassProxy(u.hostname, proxyState.noProxy);
-    const tunnelSock = useProxy ? await createTunnelSocket(u) : null;
-    if (this.closed) {
-      tunnelSock?.destroy();
-      throw new Error('H2Pool is closed.');
-    }
-    let session;
-    try {
-      session = http2.connect(origin, useProxy ? { createConnection: () => tunnelSock } : undefined);
-    } catch (err) {
-      tunnelSock?.destroy();
-      throw err;
-    }
-    if (this.closed) {
-      session.destroy();
-      throw new Error('H2Pool is closed.');
-    }
-    const entry = { origin, session, active: 0, draining: false, closed: false };
-    const drop = () => {
-      if (this.entries.get(origin) === entry) this.entries.delete(origin);
-    };
-    session.on('goaway', () => {
-      entry.draining = true;
-      drop();
-      this.draining.add(entry);
-      if (entry.active === 0 && !entry.closed) {
-        entry.closed = true;
-        this.draining.delete(entry);
-        session.close();
-      }
-    });
-    session.on('close', () => {
-      entry.closed = true;
-      drop();
-      this.draining.delete(entry);
-    });
-    session.on('error', () => {
-      entry.closed = true;
-      drop();
-      this.draining.delete(entry);
-      try { session.destroy(); } catch { /* ignore */ }
-    });
-    this.entries.set(origin, entry);
-    return entry;
-  }
-
-  async acquire(origin) {
-    while (true) {
-      if (this.closed) throw new Error('H2Pool is closed.');
-      let entry = this.entries.get(origin);
-      if (!entry || entry.draining || entry.closed || entry.session.destroyed || entry.session.closed) {
-        let p = this.pending.get(origin);
-        if (!p) {
-          p = this._open(origin).finally(() => this.pending.delete(origin));
-          this.pending.set(origin, p);
-        }
-        entry = await p;
-      }
-      if (this.closed) throw new Error('H2Pool is closed.');
-      if (entry.draining || entry.closed || entry.session.destroyed || entry.session.closed) continue;
-      entry.active++;
-      let released = false;
-      return {
-        session: entry.session,
-        release: () => {
-          if (released) return;
-          released = true;
-          entry.active = Math.max(0, entry.active - 1);
-          if (entry.draining && entry.active === 0 && !entry.closed) {
-            entry.closed = true;
-            this.draining.delete(entry);
-            try { entry.session.close(); } catch { /* ignore */ }
-          }
-        },
-      };
-    }
-  }
-
-  closeAll({ force = false } = {}) {
-    this.closed = true;
-    const all = [...this.entries.values(), ...this.draining];
-    this.entries.clear();
-    this.draining.clear();
-    for (const entry of all) {
-      entry.closed = true;
-      try { force ? entry.session.destroy() : entry.session.close(); } catch { /* ignore */ }
-    }
-  }
 }
 
 function abortableSleep(ms, signal) {
@@ -275,307 +84,146 @@ function abortableSleep(ms, signal) {
   });
 }
 
-async function h2Request(pool, origin, headers, body = null, { timeoutMs = 20000, signal } = {}) {
-  const abortErr = () => (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
-  if (signal?.aborted) throw abortErr();
-  const { session, release } = await pool.acquire(origin);
-  if (signal?.aborted) {
-    release();
-    throw abortErr();
-  }
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let req = null;
-    const chunks = [];
-    let respHeaders = {};
-    const finish = (err, res) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      release();
-      if (err) reject(err);
-      else resolve(res);
-    };
-    const timer = setTimeout(() => {
-      try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ }
-      finish(new Error(`HTTP/2 request timeout after ${timeoutMs}ms`));
-    }, timeoutMs);
-    const onAbort = () => {
-      try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ }
-      finish(abortErr());
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    if (signal?.aborted) return finish(abortErr());
-    try {
-      req = session.request(headers, { endStream: body == null });
-    } catch (err) {
-      return finish(err);
-    }
-    req.on('response', hdrs => { respHeaders = hdrs; });
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => finish(null, {
-      status: Number(respHeaders[':status'] || 0),
-      headers: respHeaders,
-      body: Buffer.concat(chunks).toString('utf8'),
-    }));
-    req.on('error', err => finish(err));
-    req.on('close', () => finish(new Error('HTTP/2 stream closed before end')));
-    if (body != null) req.end(body);
+async function refreshXsrfToken(auth, { origin = PROTO.origin, timeoutMs = 15_000, signal } = {}) {
+  const effOrigin = String(origin).replace(/\/+$/, '');
+  const { xsrfUrl } = buildRpcEndpoints(resolveRpcPrefix(auth), effOrigin);
+  const reqSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs);
+  const res = await fetch(xsrfUrl, {
+    headers: {
+      Accept: 'text/plain',
+      'User-Agent': PROTO.userAgent,
+      ...(auth?.cookie ? { Cookie: auth.cookie } : {}),
+    },
+    signal: reqSignal,
   });
-}
-
-function mergeUnique(target, items) {
-  for (const x of items) {
-    if (x && !target.includes(x)) target.push(x);
-  }
-}
-
-async function probeHnvqhb(auth, { conversationId, requestId = '', responseId = '', origin = PROTO.origin, timeoutMs = 20_000, signal }) {
-  const inner = JSON.stringify([conversationId, 10, null, 1, [0], [4], null, 1]);
-  const { res, rawText } = await batchexecutePost('hNvQHb', inner, auth, { origin, timeoutMs, signal });
   if (res.status === 401 || res.status === 403) {
-    throw new AuthExpiredError(`hNvQHb HTTP ${res.status}`, { statusCode: res.status, routed: true });
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    throw new AuthExpiredError(`XSRF refresh HTTP ${res.status}`, { statusCode: res.status });
   }
-  if (res.status === 429 || res.status >= 500) return { retry: true, turn: null };
-  if (!res.ok) throw new Error(`hNvQHb HTTP ${res.status}`);
-  const parsed = parseHnvqhbResponse(rawText, { targetReqId: requestId, targetRespId: responseId });
-  if (parsed.authExpired) {
-    throw new AuthExpiredError(`hNvQHb auth expired (${parsed.errorCode || 'login_redirect'})`, {
-      statusCode: 401,
-      routed: true,
-    });
+  if (res.status === 429 || res.status >= 500) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    throw new Error(`XSRF refresh HTTP ${res.status}`);
   }
-  return { retry: false, turn: parsed.turn };
+  const tok = (await res.text()).trim();
+  if (!res.ok || !tok || tok.startsWith('<') || /[\r\n]/.test(tok) || tok.length > 512) {
+    throw new AuthExpiredError(`XSRF refresh failed (HTTP ${res.status})`, { statusCode: res.status || 401 });
+  }
+  if (auth && typeof auth === 'object') auth.graphqlXsrf = tok;
+  return tok;
 }
 
-// Unified push + truth-reconcile turn engine:
-// - WebChannel submits the turn and delivers fast streaming updates.
-// - Once routed, non-destructive hNvQHb reconciliation runs at the server-negotiated heartbeat
-//   whenever the stream stops making observable progress, and seamlessly takes over if the
-//   stream drops, stalls behind cloud state, or completes empty (remy continuation chain).
-export async function executeTurn(pool, auth, params, callbacks = {}) {
-  const {
-    prompt = '',
+async function graphqlPost(url, body, auth, { extHeader = '', origin = PROTO.origin, timeoutMs = 20_000, signal } = {}) {
+  const effOrigin = String(origin).replace(/\/+$/, '');
+  const authuser = String(auth?.authuser || '0').trim() || '0';
+  const deadline = Date.now() + timeoutMs;
+  const rem = () => Math.max(1000, deadline - Date.now());
+  const send = xsrf => {
+    const reqSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(rem())])
+      : AbortSignal.timeout(rem());
+    return fetch(url, {
+      method: 'POST',
+      headers: {
+        Origin: effOrigin,
+        Referer: buildAgentPageUrl(authuser, '/agent', effOrigin),
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Framework-XSRF-Token': xsrf || '',
+        'User-Agent': PROTO.userAgent,
+        ...(auth?.cookie ? { Cookie: auth.cookie } : {}),
+        ...(extHeader ? { 'x-goog-ext-525001261-bin': extHeader } : {}),
+      },
+      body,
+      signal: reqSignal,
+    });
+  };
+  let xsrf = auth?.graphqlXsrf || '';
+  if (!xsrf) xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal });
+  let res = await send(xsrf);
+  if (res.status === 400) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal });
+    res = await send(xsrf);
+  }
+  if (res.status === 401 || res.status === 403) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    throw new AuthExpiredError(`GraphQL HTTP ${res.status}`, { statusCode: res.status });
+  }
+  return res;
+}
+
+export async function submitTurn(
+  auth,
+  {
+    prompt,
     modelSpec = {},
-    featureMode = 'remy',
     identifiers = {},
     attachments = [],
-    takeover = false,
-    timeoutMs = 600_000,
-    heartbeatMs: overrideHeartbeatMs,
+    turnId = randomUUID(),
+    timeoutMs = 30_000,
     signal,
     origin = PROTO.origin,
-    paHost = auth?.paHost || PROTO.paHost,
     locale = auth?.locale || 'en-US',
     timezone,
-  } = params;
+  },
+) {
+  if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
   const effOrigin = String(origin).replace(/\/+$/, '');
-  const effPaHost = String(paHost).replace(/\/+$/, '');
-  const deadline = Date.now() + timeoutMs;
+  const { gqlSubscribeUrl } = buildRpcEndpoints(resolveRpcPrefix(auth), effOrigin);
+  const { body } = buildSubscribeBody({ prompt, turnId, auth, modelSpec, identifiers, attachments });
+  const extHeader = buildExtHeader({
+    bl: auth?.bl || PROTO.defaultBl,
+    locale,
+    timezone,
+    modeCategoryNum: modelSpec.modeCategoryNum,
+    thinkingLevelNum: modelSpec.thinkingNum,
+    modeId: modelSpec.modeId,
+  });
+
+  const subAbort = new AbortController();
+  const combinedSignal = signal ? AbortSignal.any([signal, subAbort.signal]) : subAbort.signal;
+  const res = await graphqlPost(gqlSubscribeUrl, body, auth, {
+    extHeader,
+    origin: effOrigin,
+    timeoutMs,
+    signal: combinedSignal,
+  });
+  if (!res.ok) {
+    const txt = (await res.text().catch(() => '')).slice(0, 240);
+    throw new Error(`executeSubscription HTTP ${res.status}: ${txt}`);
+  }
+  if (/text\/html/i.test(res.headers.get('content-type') || '')) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    throw new AuthExpiredError('executeSubscription returned HTML login page.', { statusCode: 401 });
+  }
+  if (!res.body) throw new Error('executeSubscription returned an empty response body.');
 
   const state = {
-    phase: takeover ? 'POLLING' : '',
+    phase: '',
     conversationId: identifiers.conversationId || '',
-    requestId: takeover ? (identifiers.requestId || '') : '',
-    responseId: takeover ? (identifiers.responseId || '') : '',
+    requestId: '',
+    responseId: '',
+    resumeToken: '',
     text: '',
-    statusUpdates: [],
-    thoughtHeaders: [],
     errors: [],
     blockingCard: null,
     actualRaw: { modelAttributionName: '', resolvedModeCategory: '', thinkingLevel: '' },
     done: false,
-    emptyResponse: false,
-    timedOut: false,
-    routedEmitted: takeover,
-    lastAid: 0,
-    sentForward: false,
   };
-
-  let clockMs = overrideHeartbeatMs ?? 30_000;
-  let lastProgressAt = Date.now();
-  let lastReconcileAt = 0;
-  let lastProgressKey = '';
-  let emptyTerminalSince = null;
   let authErr = null;
+  const parser = createJsonObjectStreamParser();
 
-  const emitProgress = () => {
-    const key = `${state.phase}|${state.text.length}|${state.thoughtHeaders.length}|${state.statusUpdates.length}|${state.requestId}|${state.responseId}`;
-    if (key !== lastProgressKey) {
-      lastProgressKey = key;
-      lastProgressAt = Date.now();
-    }
-    callbacks.onProgress?.({
-      phase: state.phase,
-      requestId: state.requestId,
-      responseId: state.responseId,
-      statusUpdates: [...state.statusUpdates],
-      thoughtHeaders: [...state.thoughtHeaders],
-      textPreview: state.text.slice(-240),
-      outputChars: state.text.length,
-    });
-  };
-
-  // Apply authoritative cloud turn snapshot; returns { retry, ahead }.
-  const reconcileOnce = async probeSignal => {
-    const rem = deadline - Date.now();
-    if (rem <= 0 && !takeover) return { retry: false, ahead: false };
-    const { retry, turn } = await probeHnvqhb(auth, {
-      conversationId: state.conversationId,
-      requestId: state.requestId,
-      responseId: state.responseId,
-      origin: effOrigin,
-      timeoutMs: Math.min(20_000, Math.max(1000, rem > 0 ? rem : 20_000)),
-      signal: probeSignal,
-    });
-    if (retry || !turn || state.done || signal?.aborted) return { retry, ahead: false };
-
-    const isTerminal = Boolean(turn.completeFlag || turn.candStatus === 2);
-    const hasText = Boolean(turn.text.trim());
-    const cloudAhead = Boolean(
-      (turn.requestId && state.requestId && turn.requestId !== state.requestId) ||
-      turn.text.length > state.text.length,
-    );
-
-    if (turn.conversationId) state.conversationId = turn.conversationId;
-    if (turn.requestId) state.requestId = turn.requestId;
-    if (turn.responseId) state.responseId = turn.responseId;
-    if (turn.text && (isTerminal || turn.text.length >= state.text.length)) state.text = turn.text;
-    mergeUnique(state.thoughtHeaders, turn.thoughtHeaders);
-    if (turn.blockingCard) state.blockingCard = turn.blockingCard;
-    if (turn.modelAttributionName) state.actualRaw.modelAttributionName = turn.modelAttributionName;
-    if (typeof turn.modeCatNum === 'number') state.actualRaw.modeCatNum = turn.modeCatNum;
-    if (typeof turn.thinkingNum === 'number') state.actualRaw.thinkingNum = turn.thinkingNum;
-    if (turn.slug) state.actualRaw.slug = turn.slug;
-
-    if (state.blockingCard || (isTerminal && hasText)) {
-      state.phase = 'COMPLETED';
-      state.done = true;
-      emitProgress();
-      return { retry: false, ahead: cloudAhead };
-    }
-    if (isTerminal) {
-      if (featureMode !== 'remy') {
-        state.phase = 'COMPLETED';
-        state.done = true;
-        state.emptyResponse = true;
-      } else {
-        if (emptyTerminalSince === null) emptyTerminalSince = Date.now();
-        if (Date.now() - emptyTerminalSince >= clockMs) {
-          state.phase = 'COMPLETED';
-          state.done = true;
-          state.emptyResponse = true;
-        }
-      }
-    } else {
-      emptyTerminalSince = null;
-    }
-    if (!state.done && (cloudAhead || !state.phase)) state.phase = 'POLLING';
-    emitProgress();
-    return { retry: false, ahead: cloudAhead };
-  };
-
-  // Phase 1: WebChannel submit + fast push stream (with non-destructive background reconciliation).
-  if (!takeover) {
-    const basePath = PROTO.gqlStreamPath;
-    const baseHeaders = {
-      origin: effOrigin,
-      referer: `${effOrigin}/`,
-      ...(auth?.cookie ? { cookie: auth.cookie } : {}),
-    };
-    const payload = buildWebChannelPayloads({
-      prompt, auth, modelSpec, featureMode, identifiers, attachments, locale, timezone, origin: effOrigin,
-    });
-    const baseRid = Math.floor(10000 + Math.random() * 80000);
-    const hsPath = `${basePath}?VER=8&RID=${baseRid}&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=${payload.encodedInitHeaders}&t=1${payload.authuserQs}`;
-    const hs = await h2Request(
-      pool,
-      effPaHost,
-      { ':method': 'POST', ':path': hsPath, ...baseHeaders, 'content-type': 'application/x-www-form-urlencoded' },
-      'count=0',
-      { timeoutMs: Math.min(20_000, Math.max(1000, deadline - Date.now())), signal },
-    );
-    if (hs.status === 401 || hs.status === 403) {
-      throw new AuthExpiredError(`WebChannel handshake HTTP ${hs.status}`, { statusCode: hs.status });
-    }
-    const gsid = String(hs.headers['x-http-session-id'] || '').trim();
-    const parsedHs = parseWebChannelHandshake(hs.body);
-    if (!gsid || !parsedHs.sid) {
-      throw new Error(`WebChannel handshake failed (HTTP ${hs.status}): ${hs.body.slice(0, 240)}`);
-    }
-    if (overrideHeartbeatMs == null && parsedHs.heartbeatMs) clockMs = parsedHs.heartbeatMs;
-    const gsidQ = encodeURIComponent(gsid);
-    const sidQ = encodeURIComponent(parsedHs.sid);
-
-    let consecutiveEmptyEof = 0;
-    let backoffStep = 0;
-    let attempt = 0;
-    let reconnectRequested = false;
-    let streamStop = false;
-    let activeAbortBack = null;
-    let reconcileTimer = null;
-    let reconcileInFlight = null;
-    const bgAbort = new AbortController();
-    const bgSignal = signal ? AbortSignal.any([signal, bgAbort.signal]) : bgAbort.signal;
-
-    const scheduleWatchdog = () => {
-      if (reconcileTimer || state.done || streamStop || authErr || signal?.aborted || !state.routedEmitted) return;
-      const baseAt = Math.max(lastProgressAt, lastReconcileAt);
-      const waitMs = Math.max(1, clockMs - (Date.now() - baseAt));
-      reconcileTimer = setTimeout(() => {
-        reconcileTimer = null;
-        if (state.done || streamStop || authErr || signal?.aborted) return;
-        if (Date.now() - Math.max(lastProgressAt, lastReconcileAt) < clockMs) {
-          scheduleWatchdog();
-          return;
-        }
-        reconcileInFlight = reconcileOnce(bgSignal)
-          .then(({ ahead }) => {
-            lastReconcileAt = Date.now();
-            if (state.done || ahead) {
-              streamStop = true;
-              activeAbortBack?.();
-            } else {
-              scheduleWatchdog();
-            }
-          })
-          .catch(err => {
-            if (bgSignal.aborted) return;
-            lastReconcileAt = Date.now();
-            if (err instanceof AuthExpiredError) {
-              authErr = err;
-              streamStop = true;
-              activeAbortBack?.();
-              return;
-            }
-            // Transient reconcile error must not disturb an active WebChannel stream.
-            scheduleWatchdog();
-          })
-          .finally(() => { reconcileInFlight = null; });
-      }, waitMs);
-    };
-
-    const handleFrame = frame => {
-      if (typeof frame.aid === 'number' && frame.aid > state.lastAid) state.lastAid = frame.aid;
-      if (frame.kind === 'complete') {
-        if (state.text.trim()) state.done = true;
-        else streamStop = true;
-        return;
-      }
-      if (frame.kind === 'reconnect') { reconnectRequested = true; return; }
-      if (frame.kind === 'stop' || frame.kind === 'close') { streamStop = true; return; }
-      if (frame.kind !== 'event') return;
-
-      const snap = extractFrameSnapshot(frame.event);
-      callbacks.onRawFrame?.(frame.event, snap);
+  const applyObjects = objs => {
+    for (const obj of objs) {
+      const snap = extractFrameSnapshot(obj);
       if (snap.phase) state.phase = snap.phase;
       if (snap.conversationId) state.conversationId = snap.conversationId;
       if (snap.requestId) state.requestId = snap.requestId;
       if (snap.responseId) state.responseId = snap.responseId;
+      if (snap.resumeToken) state.resumeToken = snap.resumeToken;
       if (snap.text) state.text = snap.text;
-      mergeUnique(state.statusUpdates, snap.statusUpdates);
-      mergeUnique(state.thoughtHeaders, snap.thoughtHeaders);
       if (snap.modelAttributionName) state.actualRaw.modelAttributionName = snap.modelAttributionName;
       if (snap.resolvedModeCategory) state.actualRaw.resolvedModeCategory = snap.resolvedModeCategory;
       if (snap.thinkingLevel) state.actualRaw.thinkingLevel = snap.thinkingLevel;
@@ -588,200 +236,351 @@ export async function executeTurn(pool, auth, params, callbacks = {}) {
         for (const e of snap.errors) {
           const code = formatErrorCode(e);
           if (AUTH_ERROR_CODES.has(code)) {
-            authErr = new AuthExpiredError(`WebChannel error code=${code}: ${e.message || ''}`, {
-              statusCode: 401,
-              routed: state.routedEmitted,
-              coords: { conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId },
-            });
+            authErr = new AuthExpiredError(`GraphQL error code=${code}: ${e.message || ''}`, { statusCode: 401 });
           }
         }
         state.done = true;
       }
-      if (!authErr && !state.routedEmitted && state.conversationId && state.requestId) {
-        state.routedEmitted = true;
-        callbacks.onRouted?.({ conversationId: state.conversationId, requestId: state.requestId });
-        scheduleWatchdog();
-      }
       if (snap.phase === 'FAILED' || snap.phase === 'STOPPED') {
         state.done = true;
-      } else if (PROTO.terminalPhases.has(snap.phase)) {
-        if (state.text.trim()) state.done = true;
-        else streamStop = true;
-      }
-      emitProgress();
-    };
-
-    try {
-      while (!state.done && !streamStop && !authErr && !signal?.aborted) {
-        const rem = deadline - Date.now();
-        if (rem <= 0) { state.timedOut = true; break; }
-        attempt++;
-        reconnectRequested = false;
-        const backStartedAt = Date.now();
-        const backPath = `${basePath}?gsessionid=${gsidQ}&VER=8&RID=rpc&SID=${sidQ}&AID=${state.lastAid}&CI=0&TYPE=xmlhttp&%24httpHeaders=${payload.encodedAuthHeaders}&t=${attempt}${payload.authuserQs}`;
-        const { session, release } = await pool.acquire(effPaHost);
-        if (signal?.aborted) { release(); break; }
-        let attemptBytes = 0;
-        let gotEvent = false;
-        let backErr = null;
-        let backStatus = 0;
-        let timer = null;
-        let req = null;
-        const parser = createWebChannelFrameParser();
-        const abortBack = () => {
-          try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ }
-        };
-        activeAbortBack = abortBack;
-        const onAbort = () => abortBack();
-        signal?.addEventListener('abort', onAbort, { once: true });
-        timer = setTimeout(abortBack, rem);
-
-        let fwdPromise = null;
-        try {
-          req = session.request({ ':method': 'GET', ':path': backPath, ...baseHeaders });
-          await new Promise(resolve => {
-            req.on('response', hdrs => {
-              backStatus = Number(hdrs[':status'] || 0);
-              if (backStatus === 401 || backStatus === 403) {
-                authErr = new AuthExpiredError(`WebChannel backchannel HTTP ${backStatus}`, {
-                  statusCode: backStatus,
-                  routed: state.routedEmitted,
-                  coords: { conversationId: state.conversationId, requestId: state.requestId, responseId: state.responseId },
-                });
-                abortBack();
-                return;
-              }
-              if (backStatus !== 200) {
-                backErr = new Error(`WebChannel backchannel HTTP ${backStatus}`);
-                abortBack();
-                return;
-              }
-              if (!state.sentForward) {
-                state.sentForward = true;
-                const fwdPath = `${basePath}?gsessionid=${gsidQ}&VER=8&SID=${sidQ}&RID=${baseRid + 1}&AID=${state.lastAid}&%24httpHeaders=${payload.encodedAuthHeaders}&t=1${payload.authuserQs}`;
-                fwdPromise = h2Request(
-                  pool,
-                  effPaHost,
-                  { ':method': 'POST', ':path': fwdPath, ...baseHeaders, 'content-type': 'application/x-www-form-urlencoded' },
-                  payload.forwardBody,
-                  { timeoutMs: Math.min(20_000, Math.max(1000, deadline - Date.now())), signal },
-                ).then(res => {
-                  if (res.status === 401 || res.status === 403) {
-                    authErr = new AuthExpiredError(`WebChannel forward HTTP ${res.status}`, { statusCode: res.status });
-                    abortBack();
-                  } else if (res.status !== 200) {
-                    backErr = new Error(`WebChannel forward HTTP ${res.status}: ${res.body.slice(0, 240)}`);
-                    abortBack();
-                  }
-                }).catch(err => {
-                  backErr = err;
-                  abortBack();
-                });
-              }
-            });
-            req.on('data', chunk => {
-              attemptBytes += chunk.length;
-              for (const f of parser.push(chunk)) {
-                if (f.kind === 'event') gotEvent = true;
-                handleFrame(f);
-                if (state.done || streamStop || reconnectRequested || authErr) abortBack();
-              }
-            });
-            req.on('end', () => {
-              for (const f of parser.end()) {
-                if (f.kind === 'event') gotEvent = true;
-                handleFrame(f);
-              }
-              resolve();
-            });
-            req.on('error', err => {
-              if (!state.done && !streamStop && !authErr && !signal?.aborted) backErr = backErr || err;
-              resolve();
-            });
-            req.on('close', resolve);
-          });
-          if (fwdPromise) await fwdPromise;
-        } finally {
-          clearTimeout(timer);
-          activeAbortBack = null;
-          signal?.removeEventListener('abort', onAbort);
-          release();
-        }
-
-        if (authErr || state.done || streamStop || signal?.aborted) break;
-        if (backErr && !state.routedEmitted) throw backErr;
-        if (backErr && state.routedEmitted) break;
-        if (Date.now() >= deadline) { state.timedOut = true; break; }
-        const backLifeMs = Date.now() - backStartedAt;
-        if (gotEvent) {
-          consecutiveEmptyEof = 0;
-          backoffStep = 0;
-        } else if (attemptBytes === 0 && ++consecutiveEmptyEof >= 2) {
-          break;
-        }
-        if (!gotEvent && (attemptBytes === 0 || backLifeMs < 1000)) {
-          const delay = Math.min(1000, 250 * 2 ** backoffStep++);
-          await abortableSleep(Math.min(delay, Math.max(0, deadline - Date.now())), signal);
-        }
-      }
-    } finally {
-      clearTimeout(reconcileTimer);
-      bgAbort.abort();
-      if (reconcileInFlight) await reconcileInFlight.catch(() => {});
-      // Only explicit cancel sends TYPE=terminate; disconnect/handoff/shutdown must NOT.
-      if (signal?.aborted && signal.reason === 'cancel') {
-        const termPath = `${basePath}?gsessionid=${gsidQ}&VER=8&SID=${sidQ}&RID=${baseRid + 2}&AID=${state.lastAid}&TYPE=terminate&%24httpHeaders=${payload.encodedAuthHeaders}&t=1${payload.authuserQs}`;
-        await h2Request(pool, effPaHost, { ':method': 'POST', ':path': termPath, ...baseHeaders }, '', { timeoutMs: 5000 }).catch(() => {});
+      } else if (PROTO.terminalPhases.has(snap.phase) && state.text.trim()) {
+        state.done = true;
       }
     }
-  }
+  };
 
-  if (authErr) throw authErr;
-
-  // Phase 2: Authoritative hNvQHb reconciliation when routed turn has not reached terminal truth.
-  const canReconcile = Boolean(
-    !state.done &&
-      !signal?.aborted &&
-      !state.errors.length &&
-      !state.blockingCard &&
-      state.phase !== 'FAILED' &&
-      state.phase !== 'STOPPED' &&
-      state.conversationId &&
-      (state.requestId || state.responseId),
-  );
-  if (canReconcile) {
-    state.timedOut = false;
-    let backoff = Math.min(2000, clockMs);
-    const maxBackoff = Math.min(15_000, Math.max(backoff, clockMs));
-    let probed = false;
-    while (!state.done && !signal?.aborted) {
-      if (probed && Date.now() >= deadline) { state.timedOut = true; break; }
-      probed = true;
-      await reconcileOnce(signal);
-      if (state.done || signal?.aborted) break;
-      const wait = Math.min(backoff, Math.max(0, deadline - Date.now()));
-      if (wait <= 0) { state.timedOut = true; break; }
-      await abortableSleep(wait, signal);
-      backoff = Math.min(maxBackoff, backoff * 2);
-    }
-  }
-
-  return {
-    text: state.text,
+  const buildResult = aborted => ({
+    aborted,
+    done: aborted ? false : state.done,
     phase: state.phase,
-    done: state.done,
-    emptyResponse: state.emptyResponse,
-    timedOut: state.timedOut,
-    aborted: Boolean(signal?.aborted),
     conversationId: state.conversationId,
+    rootRequestId: state.requestId,
     requestId: state.requestId,
     responseId: state.responseId,
-    statusUpdates: state.statusUpdates,
-    thoughtHeaders: state.thoughtHeaders,
+    resumeToken: state.resumeToken,
+    clientTurnId: turnId,
+    text: state.text,
     errors: state.errors,
     blockingCard: state.blockingCard,
     actual: computeActualAttribution(modelSpec, state.actualRaw),
+  });
+
+  const reader = res.body.getReader();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        applyObjects(parser.end());
+        break;
+      }
+      applyObjects(parser.push(value));
+      // Finish the current chunk before aborting so co-located errors/fast completions are never missed.
+      if (authErr || state.done || (state.conversationId && state.requestId)) {
+        subAbort.abort('routed');
+        break;
+      }
+    }
+  } catch (err) {
+    if (!subAbort.signal.aborted) {
+      if (signal?.aborted) return buildResult(true);
+      throw err;
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* ignore */ }
+  }
+
+  if (authErr) throw authErr;
+  if (signal?.aborted) return buildResult(true);
+  if (!state.done && (!state.conversationId || !state.requestId)) {
+    throw new Error('executeSubscription ended before routing (missing conversationId or requestId).');
+  }
+
+  return buildResult(false);
+}
+
+export async function stopTurn(auth, resumeToken, { origin = PROTO.origin, timeoutMs = 10_000, signal } = {}) {
+  const token = String(resumeToken || '').trim();
+  if (!token) return { stopped: false };
+  const effOrigin = String(origin).replace(/\/+$/, '');
+  const { gqlQueryUrl } = buildRpcEndpoints(resolveRpcPrefix(auth), effOrigin);
+  const body = JSON.stringify({
+    querySignature: PROTO.gqlStopSignature,
+    variables: { input: { resumeToken: token, partialResponseAlreadyPresented: true } },
+  });
+  const res = await graphqlPost(gqlQueryUrl, body, auth, { origin: effOrigin, timeoutMs, signal });
+  if (!res.ok) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    return { stopped: false, status: res.status };
+  }
+  const raw = await res.json().catch(() => null);
+  const list = Array.isArray(raw) ? raw : [raw];
+  return { stopped: list.some(x => Boolean(x?.data?.stopGeneration?.stopped)), status: res.status };
+}
+
+export async function pollTurn(
+  auth,
+  {
+    conversationId,
+    rootRequestId = '',
+    requestId = '',
+    responseId = '',
+    clientTurnId = '',
+    modelSpec = {},
+    timeoutMs = 600_000,
+    graceMs = 30_000,
+    pollIntervalMs,
+    signal,
+    origin = PROTO.origin,
+  },
+  { onProgress } = {},
+) {
+  const effOrigin = String(origin).replace(/\/+$/, '');
+  const deadline = Date.now() + timeoutMs;
+  const anchorReqId = rootRequestId || requestId;
+  const minBackoff = pollIntervalMs ?? 2000;
+  const maxBackoff = pollIntervalMs ?? 15_000;
+  let backoff = minBackoff;
+  let graceSince = null;
+  let graceKey = '';
+  let rpcErrSince = null;
+  let lastText = '';
+  let lastTurn = null;
+  let probed = false;
+
+  while (!signal?.aborted) {
+    const rem = deadline - Date.now();
+    if (probed && rem <= 0) {
+      return {
+        done: false,
+        timedOut: true,
+        aborted: false,
+        conversationId,
+        rootRequestId: anchorReqId,
+        requestId: lastTurn?.requestId || anchorReqId,
+        responseId: lastTurn?.responseId || responseId,
+        text: lastText,
+        thoughtHeaders: lastTurn?.thoughtHeaders || [],
+        blockingCard: null,
+        actual: computeActualAttribution(modelSpec, lastTurn || {}),
+      };
+    }
+    probed = true;
+    const inner = JSON.stringify([conversationId, 10, null, 1, [0], [4], null, 1]);
+    let res, rawText;
+    try {
+      ({ res, rawText } = await batchexecutePost('hNvQHb', inner, auth, {
+        origin: effOrigin,
+        timeoutMs: Math.min(20_000, Math.max(1000, rem > 0 ? rem : 10_000)),
+        signal,
+      }));
+    } catch (err) {
+      if (signal?.aborted) break;
+      // Retry transient network resets / per-request timeouts until overall deadline.
+      backoff = maxBackoff;
+      const wait = Math.min(backoff, Math.max(0, deadline - Date.now()));
+      if (wait <= 0) continue;
+      await abortableSleep(wait, signal);
+      continue;
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new AuthExpiredError(`hNvQHb HTTP ${res.status}`, { statusCode: res.status, routed: true });
+    }
+    if (res.status === 429 || res.status >= 500) {
+      backoff = maxBackoff;
+      const wait = Math.min(backoff, Math.max(0, deadline - Date.now()));
+      if (wait <= 0) continue;
+      await abortableSleep(wait, signal);
+      continue;
+    }
+    if (!res.ok) throw new Error(`hNvQHb HTTP ${res.status}`);
+
+    const parsed = parseHnvqhbResponse(rawText, {
+      rootReqId: anchorReqId,
+      targetRespId: responseId,
+      clientTurnId,
+    });
+    if (parsed.authExpired) {
+      throw new AuthExpiredError(`hNvQHb auth expired (${parsed.errorCode || 'login_redirect'})`, {
+        statusCode: 401,
+        routed: true,
+      });
+    }
+    if (parsed.rpcError) {
+      if (rpcErrSince === null) rpcErrSince = Date.now();
+      if (Date.now() - rpcErrSince >= graceMs * 2) {
+        return {
+          done: true,
+          rpcError: true,
+          errorCode: parsed.errorCode || 'rpc_error',
+          aborted: false,
+          timedOut: false,
+          conversationId,
+          rootRequestId: anchorReqId,
+          requestId: lastTurn?.requestId || anchorReqId,
+          responseId: lastTurn?.responseId || responseId,
+          text: lastText,
+          thoughtHeaders: lastTurn?.thoughtHeaders || [],
+          blockingCard: null,
+          actual: computeActualAttribution(modelSpec, lastTurn || {}),
+        };
+      }
+    } else {
+      rpcErrSince = null;
+    }
+    if (parsed.turn) {
+      const t = parsed.turn;
+      lastTurn = t;
+      if (t.text) lastText = t.text;
+      const isTerminal = Boolean(t.completeFlag || t.candStatus === 2);
+      const hasText = Boolean(t.text.trim());
+      const finish = extra => ({
+        done: true,
+        aborted: false,
+        timedOut: false,
+        conversationId: t.conversationId || conversationId,
+        rootRequestId: t.rootRequestId || anchorReqId,
+        requestId: t.requestId || anchorReqId,
+        responseId: t.responseId || responseId,
+        text: t.text,
+        thoughtHeaders: t.thoughtHeaders,
+        blockingCard: t.blockingCard,
+        actual: computeActualAttribution(modelSpec, t),
+        ...extra,
+      });
+
+      onProgress?.({
+        phase: t.hasOpenSubcards ? 'RUNNING' : 'POLLING',
+        requestId: t.requestId,
+        responseId: t.responseId,
+        thoughtHeaders: t.thoughtHeaders,
+        textPreview: t.text.slice(-240),
+        outputChars: t.text.length,
+      });
+
+      const waitGrace = key => {
+        if (graceKey !== key || graceSince === null) {
+          graceKey = key;
+          graceSince = Date.now();
+        }
+        return Date.now() - graceSince >= graceMs;
+      };
+
+      if (t.isStopped) return finish({ stopped: true });
+      if (t.hasBlocked) {
+        return finish({
+          blockingCard: t.blockingCard || {
+            kind: 'blocked',
+            title: 'Action required',
+            summary: 'Gemini requires user confirmation or input in the web UI.',
+          },
+        });
+      }
+      if (t.hasOpenSubcards) {
+        graceSince = null;
+        graceKey = '';
+      } else if (isTerminal && hasText) {
+        // When subagents just completed on a turn that spawned them, wait graceMs for cloud to mount the synthesis continuation turn.
+        if (t.curHasSubcards) {
+          if (waitGrace(`${t.requestId}:subcard-handoff`)) return finish({ emptyResponse: false });
+        } else {
+          return finish({ emptyResponse: false });
+        }
+      } else if (isTerminal) {
+        // Empty terminal turn may still receive a delayed system auto-continuation child.
+        if (waitGrace(`${t.requestId}:empty`)) return finish({ emptyResponse: true });
+      } else {
+        graceSince = null;
+        graceKey = '';
+      }
+    }
+
+    const wait = Math.min(backoff, Math.max(0, deadline - Date.now()));
+    if (wait <= 0) continue;
+    await abortableSleep(wait, signal);
+    backoff = Math.min(maxBackoff, backoff * 2);
+  }
+
+  return {
+    done: false,
+    aborted: true,
+    timedOut: false,
+    conversationId,
+    rootRequestId: anchorReqId,
+    requestId: lastTurn?.requestId || anchorReqId,
+    responseId: lastTurn?.responseId || responseId,
+    text: lastText,
+    thoughtHeaders: lastTurn?.thoughtHeaders || [],
+    blockingCard: null,
+    actual: computeActualAttribution(modelSpec, lastTurn || {}),
   };
+}
+
+export async function executeTurn(auth, params, callbacks = {}) {
+  const {
+    prompt = '',
+    modelSpec = {},
+    identifiers = {},
+    attachments = [],
+    takeover = false,
+    timeoutMs = 600_000,
+    graceMs = 30_000,
+    pollIntervalMs,
+    signal,
+    origin = PROTO.origin,
+    locale = auth?.locale || 'en-US',
+    timezone,
+  } = params;
+  const deadline = Date.now() + timeoutMs;
+
+  let coords = {
+    conversationId: identifiers.conversationId || '',
+    rootRequestId: identifiers.rootRequestId || identifiers.requestId || '',
+    requestId: identifiers.requestId || '',
+    responseId: identifiers.responseId || '',
+    resumeToken: identifiers.resumeToken || '',
+    clientTurnId: identifiers.clientTurnId || '',
+  };
+
+  if (!takeover) {
+    const sub = await submitTurn(auth, {
+      prompt,
+      modelSpec,
+      identifiers,
+      attachments,
+      timeoutMs: Math.min(30_000, Math.max(1000, deadline - Date.now())),
+      signal,
+      origin,
+      locale,
+      timezone,
+    });
+    if (sub.conversationId && sub.rootRequestId) {
+      coords = {
+        conversationId: sub.conversationId,
+        rootRequestId: sub.rootRequestId,
+        requestId: sub.requestId,
+        responseId: sub.responseId,
+        resumeToken: sub.resumeToken,
+        clientTurnId: sub.clientTurnId,
+      };
+      callbacks.onRouted?.(coords);
+    }
+    if (sub.aborted || sub.done) return sub;
+  }
+
+  const polled = await pollTurn(
+    auth,
+    {
+      ...coords,
+      modelSpec,
+      timeoutMs: Math.max(0, deadline - Date.now()),
+      graceMs,
+      pollIntervalMs,
+      signal,
+      origin,
+    },
+    callbacks,
+  );
+  return { ...polled, resumeToken: coords.resumeToken };
 }
 
 const SCOTTY_CACHE_MAX = 256;
@@ -839,9 +638,13 @@ export async function scottyUpload(
     signal: mkSig(remMs(30000)),
   });
   if (initRes.status === 401 || initRes.status === 403) {
+    try { await initRes.body?.cancel(); } catch { /* ignore */ }
     throw new AuthExpiredError(`Scotty upload init HTTP ${initRes.status}`, { statusCode: initRes.status });
   }
-  if (!initRes.ok) throw new Error(`Scotty upload init failed (HTTP ${initRes.status}).`);
+  if (!initRes.ok) {
+    try { await initRes.body?.cancel(); } catch { /* ignore */ }
+    throw new Error(`Scotty upload init failed (HTTP ${initRes.status}).`);
+  }
   const sessionUrl = initRes.headers.get('x-goog-upload-url') || initRes.headers.get('location') || '';
   const isLoopback = /^http:\/\/127\.0\.0\.1(?::\d+)?$/.test(effOrigin);
   if (!sessionUrl.startsWith('https://') && !(isLoopback && sessionUrl.startsWith(`${effOrigin}/`))) {

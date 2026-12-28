@@ -242,7 +242,6 @@ export async function bootstrapFromAgent(
     fSid,
     snlm0e,
     rpcPrefix,
-    paHost: String(wiz.GK6dn || PROTO.paHost).replace(/\/+$/, ''),
     uploadUrl: String(wiz.h1eoVe || PROTO.uploadUrl).trim(),
     uploadFeed: String(wiz.qKIAYe || PROTO.uploadFeed).trim(),
     uploadPctx: String(wiz.Ylro7b || PROTO.uploadPctx).trim(),

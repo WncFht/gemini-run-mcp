@@ -29,6 +29,9 @@ export function isPidAlive(pid) {
 export const isOwnerDead = state =>
   state?.status === 'running' && (!state.ownerPid || !isPidAlive(state.ownerPid));
 
+export const isRouted = state =>
+  Boolean(state?.conversationId && (state.rootRequestId || state.requestId));
+
 export function readRunReadOnly(dataDir, sessionId, runId) {
   const dir = assertReadableSessionsDir(dataDir);
   if (!sessionIdPattern.test(sessionId) || !runIdPattern.test(runId)) throw new Error('Invalid sessionId or runId');
