@@ -1724,7 +1724,8 @@ test('server integration: MCP stdio, aliases, full-slot hNvQHb takeover, cloud s
     assert.equal(t2.status, 'failed');
     const t3 = await a.call('gemini_run', { cwd: ws, sessionId: t1.sessionId, prompt: 'turn3', waitMs: 5000 });
     assert.equal(t3.status, 'completed');
-    const t3Req = cloud.capturedRequests.find(r => r.prompt === 'turn3');
+    const t3Req = cloud.capturedRequests.find(r => r.prompt.startsWith('turn3'));
+    assert.match(t3Req.prompt, /\[Turn limit: ~\d+ min hard wall-clock cap/);
     assert.deepEqual(t3Req.identifiers, {
       conversationId: t1Disk.conversationId,
       parentRequestId: t1Disk.requestId,

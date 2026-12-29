@@ -444,7 +444,10 @@ async function run(a, signal) {
     if (prev) store.remember(prev);
     store.clearAbortRequest(sessionId, runId);
     store.save(state);
-    launchWorker({ state, auth, prompt: ctx.inlineText ? `${ctx.inlineText}\n\n${a.prompt}` : a.prompt, attachments: ctx.attachments, sentHashes: ctx.sentHashes, modelSpec, timeoutMs, unlock, releaseSlot });
+    const limitMin = Math.max(1, Math.min(10, Math.round(timeoutMs / 60_000)));
+    const turnNote = `[Turn limit: ~${limitMin} min hard wall-clock cap (timeout discards all output). Always return your completed or partial result before the limit; if unfinished, list what remains for the next turn.]`;
+    const fullPrompt = `${ctx.inlineText ? `${ctx.inlineText}\n\n` : ''}${a.prompt}\n\n${turnNote}`;
+    launchWorker({ state, auth, prompt: fullPrompt, attachments: ctx.attachments, sentHashes: ctx.sentHashes, modelSpec, timeoutMs, unlock, releaseSlot });
     transferred = true;
 
     if (a.waitMs) {
