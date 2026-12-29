@@ -826,13 +826,17 @@ test('transport: configureProxy rejects socks5, toggles global proxy via setGlob
     assert.equal(on.noProxy, '[::1]:8080');
     const r1 = await httpGetRaw(`http://127.0.0.1:${tAddr.port}/`);
     assert.equal(r1, 'direct-ok');
-    assert.equal(proxyHits, 1, 'http.get should route through global proxy');
+    if (typeof http.setGlobalProxyFromEnv === 'function') {
+      assert.equal(proxyHits, 1, 'http.get should route through global proxy');
+    }
 
     const off = configureProxy('');
     assert.equal(off.proxy, '');
     const r2 = await httpGetRaw(`http://127.0.0.1:${tAddr.port}/`);
     assert.equal(r2, 'direct-ok');
-    assert.equal(proxyHits, 1, 'reset should restore direct connection');
+    if (typeof http.setGlobalProxyFromEnv === 'function') {
+      assert.equal(proxyHits, 1, 'reset should restore direct connection');
+    }
   } finally {
     for (const k of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy']) {
       if (k in prev) process.env[k] = prev[k];

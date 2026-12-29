@@ -54,8 +54,8 @@ export function configureProxy(proxyUrl = '') {
     resetGlobalProxy = null;
   }
   proxyState = { proxy: raw, noProxy };
-  if (raw) {
-    // Node 24+ global fetch/http proxy requires snake_case / UPPER_SNAKE_CASE keys.
+  if (raw && typeof http.setGlobalProxyFromEnv === 'function') {
+    // Node >= 24.14 / >= 25.5 global fetch/http proxy requires snake_case / UPPER_SNAKE_CASE keys.
     resetGlobalProxy = http.setGlobalProxyFromEnv({
       http_proxy: raw,
       https_proxy: raw,
