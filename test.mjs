@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createCipheriv, createHash, pbkdf2Sync } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
@@ -18,12 +19,16 @@ import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from 'node:test';
 import {
   acquireFileLock,
   bootstrapFromAgent,
+  decryptChromiumCookieValue,
+  extractBrowserCookiesFromDb,
   filterGoogleCookies,
+  probeAuthusers,
   refreshAuthSingleflight,
   runAuthCli,
   writeAuth,
@@ -676,6 +681,8 @@ test('auth: refreshAuthSingleflight double-check reuse, 10s cooldown, acquireFil
       ['login', '--authuser', 'abc'],
       ['login', '--authuser', '-1'],
       ['login', '--authuser'],
+      ['login', '--browser'],
+      ['login', '--profile'],
       ['login', '--unknown'],
       ['refresh', '--authuser', '1.5'],
       ['refresh', '--unknown'],
@@ -690,12 +697,100 @@ test('auth: refreshAuthSingleflight double-check reuse, 10s cooldown, acquireFil
       assert.equal(code, 1, `should reject ${args.join(' ')}`);
       assert.match(errs.join('\n'), /Usage:/, `should print usage for ${args.join(' ')}`);
     }
-    errs.length = 0;
-    assert.equal(await runAuthCli(['refresh', '--authuser', '2'], { dataDir: dir }), 1);
-    assert.match(errs.join('\n'), /No CDP profile/);
   } finally {
     console.error = origErr;
   }
+
+  // Email-pinned refresh relocates the right account when Google multi-login slot order shifts.
+  const pinDir = mkdtempSync(join(tmp, 'auth-pin-'));
+  writeAuth(pinDir, { cookie: 'old', authStatus: 'expired', updatedAt: 1000, authuser: '1', email: 'ultra@example.com' });
+  const fakeSlots = {
+    '0': { email: 'pro@example.com', gaiaId: '1', authuser: '0', authStatus: 'ok', models: [] },
+    '1': { email: 'other@example.com', gaiaId: '2', authuser: '1', authStatus: 'ok', models: [] },
+    '2': { email: 'ultra@example.com', gaiaId: '3', authuser: '2', authStatus: 'ok', models: [] },
+  };
+  const pinned = await refreshAuthSingleflight(pinDir, 1000, {
+    harvestFn: async () => '__Secure-1PSID=fresh; SAPISID=s',
+    bootstrapFn: async (cookie, { authuser }) => {
+      const slot = fakeSlots[authuser] || fakeSlots['0'];
+      return { ...slot, cookie, updatedAt: Date.now() };
+    },
+  });
+  assert.equal(pinned.refreshed, true);
+  assert.equal(pinned.auth.email, 'ultra@example.com');
+  assert.equal(pinned.auth.authuser, '2');
+});
+
+test('auth: decryptChromiumCookieValue, extractBrowserCookiesFromDb (v24 WAL + strict host/key scope), probeAuthusers', async () => {
+  const key = pbkdf2Sync('test-secret', 'saltysalt', 1003, 16, 'sha1');
+  const iv = Buffer.alloc(16, 0x20);
+  const enc = (plainBuf, prefix = 'v10') => {
+    const c = createCipheriv('aes-128-cbc', key, iv);
+    return Buffer.concat([Buffer.from(prefix, 'ascii'), c.update(plainBuf), c.final()]);
+  };
+  const v24Payload = (host, val) => Buffer.concat([
+    createHash('sha256').update(host, 'utf8').digest(),
+    Buffer.from(val, 'utf8'),
+  ]);
+
+  assert.equal(
+    decryptChromiumCookieValue(enc(v24Payload('.google.com', 'tok-1psid')), { v10: key }, '.google.com', 24),
+    'tok-1psid',
+  );
+  assert.equal(
+    decryptChromiumCookieValue(enc(Buffer.from('legacy-val', 'utf8'), 'v11'), { v11: key }, '.google.com', 20),
+    'legacy-val',
+  );
+  assert.equal(
+    decryptChromiumCookieValue(enc(Buffer.from('wrong-key', 'utf8')), { v10: Buffer.alloc(16, 1) }, '.google.com', 24),
+    '',
+  );
+
+  // Real temporary SQLite DB in WAL mode with v24 encrypted Google cookies, expired rows, and non-Google cookies.
+  const dbDir = mkdtempSync(join(tmp, 'cdb-'));
+  const dbPath = join(dbDir, 'Cookies');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);');
+    db.exec('CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, expires_utc INTEGER, last_access_utc INTEGER);');
+    db.prepare("INSERT INTO meta VALUES ('version', '24')").run();
+    const futureUs = BigInt(Math.floor(Date.now() / 1000) + 3600 + 11644473600) * 1000000n;
+    const pastUs = BigInt(Math.floor(Date.now() / 1000) - 60 + 11644473600) * 1000000n;
+    const ins = db.prepare('INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?)');
+    ins.run('.google.com', '__Secure-1PSID', '', enc(v24Payload('.google.com', 'psid-root')), futureUs, 100n);
+    ins.run('.google.com', 'SAPISID', '', enc(v24Payload('.google.com', 'sapisid-val')), futureUs, 200n);
+    ins.run('gemini.google.com', '__Secure-1PSIDTS', '', enc(v24Payload('gemini.google.com', 'ts-gemini')), futureUs, 300n);
+    ins.run('.google.com', '__Secure-1PSIDTS', '', enc(v24Payload('.google.com', 'ts-root')), futureUs, 400n);
+    ins.run('.google.com', 'OSID', '', enc(v24Payload('.google.com', 'expired-val')), pastUs, 500n);
+    ins.run('.github.com', '__Secure-1PSID', '', enc(v24Payload('.github.com', 'other-site')), futureUs, 600n);
+    ins.run('.google.com', 'UNLISTED', 'ignored', Buffer.alloc(0), futureUs, 700n);
+
+    // Read while DB is still open in WAL mode (simulates live running Chrome).
+    const extracted = extractBrowserCookiesFromDb(dbPath, { v10: key });
+    assert.equal(extracted.hasCore, true);
+    assert.deepEqual(extracted.jar, {
+      '__Secure-1PSID': 'psid-root',
+      SAPISID: 'sapisid-val',
+      '__Secure-1PSIDTS': 'ts-gemini',
+    });
+  } finally {
+    db.close();
+  }
+
+  // probeAuthusers discovers /u/0 and /u/1 and stops when /u/2 falls back to /u/0.
+  const probed = await probeAuthusers('c=1', {
+    maxSlots: 6,
+    bootstrapFn: async (_cookie, { authuser }) => {
+      if (authuser === '0') return { authStatus: 'ok', authuser: '0', email: 'a@example.com', gaiaId: '1', models: [] };
+      if (authuser === '1') return { authStatus: 'ok', authuser: '1', email: 'b@example.com', gaiaId: '2', models: [] };
+      return { authStatus: 'ok', authuser: '0', email: 'a@example.com', gaiaId: '1', models: [] };
+    },
+  });
+  assert.deepEqual(probed.map(a => [a.authuser, a.email]), [
+    ['0', 'a@example.com'],
+    ['1', 'b@example.com'],
+  ]);
 });
 
 // =============================================================================

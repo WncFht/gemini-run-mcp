@@ -1,19 +1,24 @@
-import { randomBytes } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { createDecipheriv, createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   closeSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
-  unlinkSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
-import http from 'node:http';
-import { homedir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { DatabaseSync } from 'node:sqlite';
 import {
   MODE_CATEGORY_INT_TO_ENUM,
   PROTO,
@@ -29,22 +34,28 @@ const GOOGLE_COOKIE_WHITELIST = new Set([
   '__Secure-1PAPISID', '__Secure-3PAPISID', 'SAPISID', 'APISID',
   'SSID', 'HSID', 'SID', 'SIDCC', 'OSID', '__Secure-OSID', 'NID', 'AEC', 'SEARCH_SAMESITE',
 ]);
+const ALLOWED_GOOGLE_HOSTS = ['.google.com', 'google.com', 'gemini.google.com', '.gemini.google.com'];
 const CORE_COOKIE_KEYS = ['__Secure-1PSID', 'SAPISID'];
-const CDP_COOKIE_URLS = [
-  'https://gemini.google.com/',
-  'https://accounts.google.com/',
-  'https://www.google.com/',
-];
-const MAC_BROWSERS = [
-  ['chrome', 'Google Chrome.app/Contents/MacOS/Google Chrome'],
-  ['brave', 'Brave Browser.app/Contents/MacOS/Brave Browser'],
-  ['edge', 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
-  ['chromium', 'Chromium.app/Contents/MacOS/Chromium'],
-  ['arc', 'Arc.app/Contents/MacOS/Arc'],
-];
-const LINUX_BINS = [
-  'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'brave-browser', 'microsoft-edge',
-];
+
+// Chromium browser cookie store locations and OS keyring identifiers.
+const MACOS_BROWSERS = {
+  chrome: { dir: 'Library/Application Support/Google/Chrome', service: 'Chrome Safe Storage', account: 'Chrome' },
+  canary: { dir: 'Library/Application Support/Google/Chrome Canary', service: 'Chrome Safe Storage', account: 'Chrome' },
+  chromium: { dir: 'Library/Application Support/Chromium', service: 'Chromium Safe Storage', account: 'Chromium' },
+  brave: { dir: 'Library/Application Support/BraveSoftware/Brave-Browser', service: 'Brave Safe Storage', account: 'Brave' },
+  edge: { dir: 'Library/Application Support/Microsoft Edge', service: 'Microsoft Edge Safe Storage', account: 'Microsoft Edge' },
+  arc: { dir: 'Library/Application Support/Arc/User Data', service: 'Arc Safe Storage', account: 'Arc' },
+};
+const LINUX_BROWSERS = {
+  chrome: { dir: '.config/google-chrome', app: 'chrome' },
+  chromium: { dir: '.config/chromium', app: 'chromium' },
+  brave: { dir: '.config/BraveSoftware/Brave-Browser', app: 'brave' },
+  edge: { dir: '.config/microsoft-edge', app: 'microsoft-edge' },
+};
+
+const WEBKIT_EPOCH_OFFSET_US = 11644473600000000n;
+const AES_CBC_IV = Buffer.alloc(16, 0x20);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const perlLock =
   'use Fcntl ":flock"; use Errno; open(my $f, "<&=", 3) or exit 2; exit(flock($f, LOCK_EX()|LOCK_NB()) ? 0 : ($!{EWOULDBLOCK} || $!{EAGAIN} ? 1 : 2));';
@@ -72,7 +83,6 @@ export function authPaths(dataDir) {
   return {
     dataDir: dir,
     authFile: join(dir, 'auth.json'),
-    profileDir: join(dir, 'cdp-profile'),
     refreshLock: join(dir, 'auth.refresh.lock'),
     refreshMeta: join(dir, 'auth.refresh.meta'),
   };
@@ -255,56 +265,6 @@ export async function bootstrapFromAgent(
   };
 }
 
-export function findChromiumBinary(hint = '') {
-  const raw = String(hint || '').trim();
-  if (raw && (raw.includes('/') || raw.includes('\\'))) {
-    const p = resolve(raw.replace(/^~(?=\/|$)/, homedir()));
-    if (!existsSync(p)) throw new Error(`Browser binary not found: ${raw}`);
-    return p;
-  }
-  const want = raw.toLowerCase();
-  if (process.platform === 'darwin') {
-    const roots = ['/Applications', join(homedir(), 'Applications')];
-    for (const [name, rel] of MAC_BROWSERS) {
-      if (want && want !== 'auto' && want !== name) continue;
-      for (const root of roots) {
-        const cand = join(root, rel);
-        if (existsSync(cand)) return cand;
-      }
-    }
-  }
-  const bins = want && want !== 'auto' ? [want] : LINUX_BINS;
-  const pathDirs = String(process.env.PATH || '').split(delimiter).filter(Boolean);
-  for (const bin of bins) {
-    for (const dir of pathDirs) {
-      const cand = join(dir, bin);
-      if (existsSync(cand)) return cand;
-    }
-  }
-  throw new Error(`No Chromium-based browser found (${raw || 'auto'}).`);
-}
-
-export function hasCdpProfile(profileDir) {
-  return existsSync(join(profileDir, 'Local State')) || existsSync(join(profileDir, 'Default'));
-}
-
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-function httpGetLoopbackJson(port, path) {
-  return new Promise((resolvePromise, reject) => {
-    const req = http.get({ hostname: '127.0.0.1', port, path, agent: false, timeout: 2500 }, res => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', chunk => { body += chunk; });
-      res.on('end', () => {
-        try { resolvePromise(JSON.parse(body)); } catch (e) { reject(e); }
-      });
-    });
-    req.on('timeout', () => req.destroy(new Error('loopback timeout')));
-    req.on('error', reject);
-  });
-}
-
 export function filterGoogleCookies(rawCookies) {
   const nowSec = Date.now() / 1000;
   const kept = [];
@@ -323,248 +283,334 @@ export function filterGoogleCookies(rawCookies) {
       : (domain === '.google.com' || cleanDom === 'google.com')
         ? 0
         : (domain.startsWith('.') ? 1 : 2);
-    kept.push({ name, value, rank, expires });
+    kept.push({ name, value, rank, lastAccess: Number(item?.lastAccess || 0), expires });
   }
-  kept.sort((a, b) => (a.rank - b.rank) || (a.expires - b.expires));
+  kept.sort((a, b) => (a.rank - b.rank) || (a.lastAccess - b.lastAccess) || (a.expires - b.expires));
   const jar = {};
   for (const c of kept) jar[c.name] = c.value;
   return jar;
 }
 
-class CdpClient {
-  constructor(wsUrl, expectedPort) {
-    const u = new URL(wsUrl);
-    if (u.protocol !== 'ws:' || u.hostname !== '127.0.0.1' || Number(u.port) !== expectedPort) {
-      throw new Error(`Rejected unexpected CDP WebSocket URL: ${wsUrl}`);
-    }
-    this.nextId = 1;
-    this.pending = new Map();
-    this.ws = new globalThis.WebSocket(wsUrl);
-    let settledReady = false;
-    this.ready = new Promise((res, rej) => {
-      const done = fn => arg => {
-        if (settledReady) return;
-        settledReady = true;
-        fn(arg);
-      };
-      this.ws.addEventListener('open', done(res), { once: true });
-      this.ws.addEventListener('error', done(() => rej(new Error('CDP WebSocket error'))), { once: true });
-      this.ws.addEventListener('close', done(() => rej(new Error('CDP WebSocket closed before open'))), { once: true });
-    });
-    this.ready.catch(() => {});
-    this.ws.addEventListener('message', ev => {
-      let msg;
-      try { msg = JSON.parse(String(ev.data)); } catch { return; }
-      const p = this.pending.get(msg?.id);
-      if (!p) return;
-      this.pending.delete(msg.id);
-      clearTimeout(p.timer);
-      if (msg.error) p.reject(new Error(`CDP ${p.method}: ${JSON.stringify(msg.error)}`));
-      else p.resolve(msg.result || {});
-    });
-    this.ws.addEventListener('close', () => {
-      for (const p of this.pending.values()) {
-        clearTimeout(p.timer);
-        p.reject(new Error('CDP WebSocket closed'));
-      }
-      this.pending.clear();
-    });
-  }
-  async call(method, params = {}, timeoutMs = 8000) {
-    const id = this.nextId++;
-    return new Promise((res, rej) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        rej(new Error(`CDP timeout: ${method}`));
-      }, timeoutMs);
-      this.pending.set(id, { method, resolve: res, reject: rej, timer });
-      this.ready.then(() => {
-        if (!this.pending.has(id)) return;
-        try {
-          this.ws.send(JSON.stringify({ id, method, params }));
-        } catch (err) {
-          this.pending.delete(id);
-          clearTimeout(timer);
-          rej(err);
-        }
-      }, err => {
-        if (!this.pending.has(id)) return;
-        this.pending.delete(id);
-        clearTimeout(timer);
-        rej(err);
-      });
-    });
-  }
-  close() {
-    try { this.ws.close(); } catch { /* ignore */ }
-  }
-}
-
-async function waitForDevToolsPort(proc, profileDir, deadlineMs, getSpawnErr) {
-  const portFile = join(profileDir, 'DevToolsActivePort');
-  while (Date.now() < deadlineMs) {
-    const err = getSpawnErr();
-    if (err) throw new Error(`Failed to launch browser: ${err.message}`);
-    if (proc.exitCode !== null) {
-      throw new Error(`Browser exited early (code=${proc.exitCode}); profile may be in use.`);
-    }
-    if (existsSync(portFile)) {
-      const lines = readFileSync(portFile, 'utf8').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      const port = Number(lines[0]);
-      if (lines.length >= 2 && Number.isInteger(port) && port >= 1 && port <= 65535 && lines[1].startsWith('/')) {
-        return port;
-      }
-    }
-    await sleep(60);
-  }
-  throw new Error('Timed out waiting for DevToolsActivePort.');
-}
-
-async function killProcessGroup(proc) {
-  if (!proc || !proc.pid || proc.exitCode !== null) return;
-  const sig = s => {
-    try { process.kill(-proc.pid, s); } catch { /* already gone */ }
-  };
-  sig('SIGTERM');
-  const end = Date.now() + 2000;
-  while (proc.exitCode === null && Date.now() < end) await sleep(50);
-  if (proc.exitCode === null) sig('SIGKILL');
-}
-
-async function launchInteractiveLogin(profileDir, { browser = '', authuser = '0' } = {}) {
-  const binary = findChromiumBinary(browser);
-  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-  // Launch a normal browser without --remote-debugging-port so accounts.google.com
-  // never rejects sign-in as an insecure/automated browser.
-  const args = [
-    `--user-data-dir=${profileDir}`,
-    '--no-first-run',
-    '--no-default-browser-check',
-  ];
-  if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
-    args.push('--no-sandbox');
-  }
-  args.push(buildAgentPageUrl(authuser, '/agent', PROTO.origin));
-  const proc = spawn(binary, args, { detached: true, stdio: 'ignore' });
-  console.log('Opened a clean browser window. Sign in to Gemini, then quit the browser (Cmd+Q) or press Enter here to finish.');
-  await new Promise((resolvePromise, reject) => {
-    let settled = false;
-    const done = fn => arg => {
-      if (settled) return;
-      settled = true;
-      if (process.stdin.isTTY) {
-        process.stdin.off('data', onEnter);
-        process.stdin.pause();
-      }
-      fn(arg);
-    };
-    const onEnter = () => { done(resolvePromise)(); };
-    if (process.stdin.isTTY) {
-      process.stdin.resume();
-      process.stdin.once('data', onEnter);
-    }
-    proc.once('error', done(err => reject(new Error(`Failed to launch browser: ${err.message}`))));
-    proc.once('close', done(() => resolvePromise()));
-  });
-  await killProcessGroup(proc);
-}
-
-export async function harvestCdpCookies(
-  profileDir,
-  { headless = true, browser = '', authuser = '0', timeoutMs = 35000, onAuthuser } = {},
-) {
-  const binary = findChromiumBinary(browser);
-  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-  const portFile = join(profileDir, 'DevToolsActivePort');
-  try { unlinkSync(portFile); } catch { /* ignore */ }
-  const args = [
-    '--remote-debugging-port=0',
-    '--remote-debugging-address=127.0.0.1',
-    `--user-data-dir=${profileDir}`,
-    '--no-first-run',
-    '--no-default-browser-check',
-  ];
-  if (headless) {
-    args.push('--headless=new', '--disable-gpu');
-    if (process.platform === 'linux') args.push('--disable-dev-shm-usage');
-  }
-  if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
-    args.push('--no-sandbox');
-  }
-  args.push(buildAgentPageUrl(authuser, '/agent', PROTO.origin));
-
-  let spawnErr = null;
-  const proc = spawn(binary, args, { detached: true, stdio: 'ignore' });
-  proc.once('error', err => { spawnErr = err; });
-  const deadline = Date.now() + timeoutMs;
-  let cdp = null;
+export function decryptChromiumCookieValue(encBuf, keys, hostKey, metaVer = 0) {
+  if (!encBuf || encBuf.length <= 3) return '';
+  const buf = Buffer.isBuffer(encBuf) ? encBuf : Buffer.from(encBuf);
+  const prefix = buf.subarray(0, 3).toString('ascii');
+  const key = keys?.[prefix];
+  const ct = buf.subarray(3);
+  if (!key || ct.length === 0 || ct.length % 16 !== 0) return '';
+  let pt;
   try {
-    const port = await waitForDevToolsPort(
-      proc,
-      profileDir,
-      Math.min(deadline, Date.now() + 20000),
-      () => spawnErr,
-    );
-    let wsUrl = '';
-    while (!wsUrl && Date.now() < deadline) {
-      if (spawnErr) throw new Error(`Failed to launch browser: ${spawnErr.message}`);
-      if (proc.exitCode !== null) throw new Error('Browser closed before CDP page target ready.');
-      const targets = await httpGetLoopbackJson(port, '/json/list').catch(() => []);
-      const pages = (Array.isArray(targets) ? targets : []).filter(
-        t => t?.type === 'page' && t.webSocketDebuggerUrl,
-      );
-      pages.sort((a, b) =>
-        (/gemini\.google\.com|accounts\.google\.com/i.test(b.url || '') ? 1 : 0) -
-        (/gemini\.google\.com|accounts\.google\.com/i.test(a.url || '') ? 1 : 0),
-      );
-      wsUrl = pages[0]?.webSocketDebuggerUrl || '';
-      if (!wsUrl) await sleep(100);
-    }
-    if (!wsUrl) throw new Error('Failed to discover CDP page WebSocket URL.');
-    cdp = new CdpClient(wsUrl, port);
-    while (Date.now() < deadline) {
-      if (proc.exitCode !== null) throw new Error('Browser window closed during CDP login.');
-      let pageState;
-      try {
-        pageState = (await cdp.call('Runtime.evaluate', {
-          expression: '(() => { const q = window.WIZ_global_data && window.WIZ_global_data.QrtxK; const m = /^\\/u\\/(\\d+)(?:\\/|$)/.exec(location.pathname); const au = q !== undefined && q !== null && q !== "" ? String(q) : (m ? m[1] : ""); return { host: location.hostname, ready: document.readyState, loggedIn: Boolean(window.WIZ_global_data && window.WIZ_global_data.SNlM0e), authuser: au }; })()',
-          returnByValue: true,
-        })).result?.value;
-      } catch (err) {
-        const msg = String(err?.message || err);
-        const transient = /context was destroyed|Cannot find .*context|navigated or closed|Frame (?:has been|was) detached|Target closed|CDP timeout: Runtime\.evaluate/i.test(msg);
-        if (!transient || proc.exitCode !== null || Date.now() >= deadline) throw err;
-        await sleep(headless ? 250 : 500);
-        continue;
-      }
-      if (pageState?.host === 'gemini.google.com' && pageState?.ready === 'complete' && pageState?.loggedIn) {
-        const res = await cdp.call('Network.getCookies', { urls: CDP_COOKIE_URLS });
-        const jar = filterGoogleCookies(res.cookies);
-        if (CORE_COOKIE_KEYS.every(k => jar[k])) {
-          const detectedAuthuser = isValidAuthuser(String(pageState.authuser ?? '')) ? String(pageState.authuser) : '';
-          if (detectedAuthuser) onAuthuser?.(detectedAuthuser);
-          if (headless) {
-            await sleep(600);
-            const res2 = await cdp.call('Network.getCookies', { urls: CDP_COOKIE_URLS }).catch(() => null);
-            const jar2 = res2 ? filterGoogleCookies(res2.cookies) : jar;
-            const finalJar = CORE_COOKIE_KEYS.every(k => jar2[k]) ? jar2 : jar;
-            return Object.entries(finalJar).map(([k, v]) => `${k}=${v}`).join('; ');
-          }
-          return Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
-        }
-      }
-      await sleep(headless ? 250 : 500);
-    }
-    throw new Error('Timed out waiting for logged-in Gemini session.');
-  } finally {
-    if (cdp) {
-      await cdp.call('Browser.close', {}, 1500).catch(() => {});
-      cdp.close();
-      const flushEnd = Date.now() + 1200;
-      while (proc.exitCode === null && Date.now() < flushEnd) await sleep(30);
-    }
-    await killProcessGroup(proc);
+    const d = createDecipheriv('aes-128-cbc', key, AES_CBC_IV);
+    pt = Buffer.concat([d.update(ct), d.final()]);
+  } catch {
+    return '';
   }
+  // Chromium Cookie DB v24+ prepends a 32-byte SHA-256(host_key) digest to plaintext values.
+  const hostHash = createHash('sha256').update(String(hostKey || ''), 'utf8').digest();
+  if (pt.length >= 32 && pt.subarray(0, 32).equals(hostHash)) {
+    pt = pt.subarray(32);
+  } else if (metaVer >= 24 && pt.length > 32) {
+    const head = pt.subarray(0, 32);
+    const tail = pt.subarray(32);
+    const headBinary = head.some(b => b < 0x20 || b > 0x7e);
+    const tailPrintable = tail.every(b => b >= 0x20 && b <= 0x7e);
+    if (headBinary && tailPrintable) pt = tail;
+  }
+  return pt.toString('utf8').trim();
+}
+
+function browserRegistry() {
+  if (process.platform === 'darwin') return MACOS_BROWSERS;
+  if (process.platform === 'linux') return LINUX_BROWSERS;
+  throw new Error('Direct browser cookie reading is supported on macOS and Linux. Use `auth import --cookie` on this OS.');
+}
+
+function readMacKeychainSecret(service, account) {
+  let lastErr = '';
+  for (const args of [
+    ['find-generic-password', '-w', '-s', service, '-a', account],
+    ['find-generic-password', '-w', '-s', service],
+  ]) {
+    try {
+      const out = execFileSync('security', args, { encoding: 'utf8', timeout: 45000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+      if (out) return out;
+    } catch (err) {
+      lastErr = String(err.stderr || err.message || '').trim();
+      if (/user canceled|interaction is not allowed/i.test(lastErr)) break;
+    }
+  }
+  throw new Error(
+    `Failed to read macOS Keychain item "${service}" (${lastErr || 'denied or unavailable'}). ` +
+    'Click "Always Allow" on the Keychain prompt, or use `gemini-run-mcp auth import --cookie <path|->`.',
+  );
+}
+
+function deriveBrowserKeys(browser) {
+  const reg = browserRegistry();
+  const spec = reg[browser];
+  if (!spec) throw new Error(`Unsupported browser: ${browser} (allowed: ${Object.keys(reg).join(', ')})`);
+  if (process.platform === 'darwin') {
+    const pw = readMacKeychainSecret(spec.service, spec.account);
+    return { v10: pbkdf2Sync(Buffer.from(pw, 'utf8'), 'saltysalt', 1003, 16, 'sha1') };
+  }
+  const keys = { v10: pbkdf2Sync('peanuts', 'saltysalt', 1, 16, 'sha1') };
+  try {
+    const pw = execFileSync('secret-tool', ['lookup', 'application', spec.app], {
+      encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (pw) keys.v11 = pbkdf2Sync(Buffer.from(pw, 'utf8'), 'saltysalt', 1, 16, 'sha1');
+  } catch {
+    // Fall back to v10 default key when libsecret is unavailable.
+  }
+  return keys;
+}
+
+function withCookieDbSnapshot(dbPath, fn) {
+  const td = mkdtempSync(join(tmpdir(), 'grm-cdb-'));
+  try {
+    chmodSync(td, 0o700);
+    const dst = join(td, 'Cookies');
+    copyFileSync(dbPath, dst);
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      const side = dbPath + suffix;
+      if (existsSync(side)) {
+        try { copyFileSync(side, dst + suffix); } catch { /* ignore transient sidecar race */ }
+      }
+    }
+    const db = new DatabaseSync(dst, { readOnly: true, readBigInts: true });
+    try { return fn(db); }
+    finally { db.close(); }
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
+}
+
+function hasCoreGoogleCookies(dbPath) {
+  const hostPh = ALLOWED_GOOGLE_HOSTS.map(() => '?').join(',');
+  const keyPh = CORE_COOKIE_KEYS.map(() => '?').join(',');
+  try {
+    return withCookieDbSnapshot(dbPath, db => {
+      const row = db
+        .prepare(`SELECT COUNT(DISTINCT name) AS n FROM cookies WHERE host_key IN (${hostPh}) AND name IN (${keyPh})`)
+        .get(...ALLOWED_GOOGLE_HOSTS, ...CORE_COOKIE_KEYS);
+      return Number(row?.n || 0n) >= CORE_COOKIE_KEYS.length;
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function extractBrowserCookiesFromDb(dbPath, keys) {
+  const whitelist = [...GOOGLE_COOKIE_WHITELIST];
+  const hostPh = ALLOWED_GOOGLE_HOSTS.map(() => '?').join(',');
+  const namePh = whitelist.map(() => '?').join(',');
+  const { metaVer, rows } = withCookieDbSnapshot(dbPath, db => {
+    let ver = 0;
+    try {
+      ver = Number(db.prepare("SELECT value FROM meta WHERE key = 'version'").get()?.value || 0);
+    } catch { /* ignore */ }
+    const list = db
+      .prepare(
+        `SELECT host_key, name, value, encrypted_value, expires_utc, last_access_utc ` +
+        `FROM cookies WHERE host_key IN (${hostPh}) AND name IN (${namePh})`,
+      )
+      .all(...ALLOWED_GOOGLE_HOSTS, ...whitelist);
+    return { metaVer: ver, rows: list };
+  });
+
+  const raw = [];
+  for (const r of rows) {
+    let value = String(r.value || '').trim();
+    if (!value && r.encrypted_value?.length) {
+      value = decryptChromiumCookieValue(r.encrypted_value, keys, r.host_key, metaVer);
+    }
+    if (!value) continue;
+    const expiresUs = typeof r.expires_utc === 'bigint' ? r.expires_utc : BigInt(r.expires_utc || 0);
+    const expiresSec = expiresUs > WEBKIT_EPOCH_OFFSET_US ? Number((expiresUs - WEBKIT_EPOCH_OFFSET_US) / 1000000n) : 0;
+    const lastAccessUs = typeof r.last_access_utc === 'bigint' ? r.last_access_utc : BigInt(r.last_access_utc || 0);
+    raw.push({
+      name: String(r.name),
+      value,
+      domain: String(r.host_key),
+      expires: expiresSec,
+      lastAccess: Number(lastAccessUs / 1000000n),
+    });
+  }
+  const jar = filterGoogleCookies(raw);
+  return {
+    jar,
+    cookie: Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; '),
+    hasCore: CORE_COOKIE_KEYS.every(k => Boolean(jar[k])),
+  };
+}
+
+function discoverBrowserProfiles(browser) {
+  const reg = browserRegistry();
+  const spec = reg[browser];
+  if (!spec) return [];
+  const root = join(homedir(), spec.dir);
+  if (!existsSync(root)) return [];
+
+  let infoCache = {};
+  const lsPath = join(root, 'Local State');
+  if (existsSync(lsPath)) {
+    try { infoCache = JSON.parse(readFileSync(lsPath, 'utf8'))?.profile?.info_cache || {}; } catch { /* ignore */ }
+  }
+
+  const dirs = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name === 'Default' || /^Profile \d+$/.test(entry.name)) dirs.push(entry.name);
+  }
+
+  const profiles = [];
+  for (const profileId of dirs) {
+    const pDir = join(root, profileId);
+    const netDb = join(pDir, 'Network', 'Cookies');
+    const legacyDb = join(pDir, 'Cookies');
+    const dbPath = existsSync(netDb) ? netDb : (existsSync(legacyDb) ? legacyDb : '');
+    if (!dbPath) continue;
+    const wal = dbPath + '-wal';
+    const mtime = Math.max(statSync(dbPath).mtimeMs, existsSync(wal) ? statSync(wal).mtimeMs : 0);
+    const meta = infoCache[profileId] || {};
+    profiles.push({
+      browser,
+      profile: profileId,
+      displayName: String(meta.name || profileId),
+      userName: String(meta.user_name || ''),
+      dbPath,
+      mtime,
+    });
+  }
+  profiles.sort((a, b) => b.mtime - a.mtime);
+  return profiles;
+}
+
+export function extractBrowserCookies({ browser = '', profile = '' } = {}) {
+  const reg = browserRegistry();
+  const req = String(browser || '').trim().toLowerCase();
+  let candidates;
+  if (!req || req === 'auto') {
+    candidates = Object.keys(reg);
+  } else if (reg[req]) {
+    candidates = [req];
+  } else {
+    throw new Error(`Unsupported browser "${browser}". Allowed: auto, ${Object.keys(reg).join(', ')}`);
+  }
+
+  const wantProfile = String(profile || '').trim().toLowerCase();
+  let sawAnyDb = false;
+  let matchedAnyProfile = false;
+  const results = [];
+
+  for (const b of candidates) {
+    let profs = discoverBrowserProfiles(b);
+    if (!profs.length) continue;
+    sawAnyDb = true;
+    if (wantProfile) {
+      profs = profs.filter(p =>
+        p.profile.toLowerCase() === wantProfile ||
+        p.displayName.toLowerCase() === wantProfile ||
+        (p.userName && p.userName.toLowerCase().includes(wantProfile)),
+      );
+      if (!profs.length) continue;
+    }
+    matchedAnyProfile = true;
+
+    // Pre-check SQLite before reading OS keyring so unused browsers never trigger a Keychain prompt.
+    const eligible = profs.filter(p => hasCoreGoogleCookies(p.dbPath));
+    if (!eligible.length) continue;
+
+    let keys;
+    try {
+      keys = deriveBrowserKeys(b);
+    } catch (err) {
+      if (candidates.length === 1) throw err;
+      continue;
+    }
+
+    for (const p of eligible) {
+      try {
+        const res = extractBrowserCookiesFromDb(p.dbPath, keys);
+        if (!res.hasCore) continue;
+        results.push({
+          browser: b,
+          profile: p.profile,
+          displayName: p.displayName,
+          userName: p.userName,
+          cookie: res.cookie,
+          keyCount: Object.keys(res.jar).length,
+          hasTs: Boolean(res.jar['__Secure-1PSIDTS'] || res.jar['__Secure-3PSIDTS']),
+          mtime: p.mtime,
+        });
+      } catch { /* try next profile */ }
+    }
+    if (results.length) break;
+  }
+
+  if (!sawAnyDb) {
+    throw new Error(`No Chromium browser Cookies database found (${req || 'auto'}). Sign in to gemini.google.com in Chrome, or use \`auth import --cookie\`.`);
+  }
+  if (wantProfile && !matchedAnyProfile) {
+    throw new Error(`No browser profile matched "${profile}".`);
+  }
+  if (!results.length) {
+    throw new Error('No logged-in Google session found in local browser cookies. Open https://gemini.google.com in Chrome and sign in first.');
+  }
+  results.sort((a, b) => (Number(b.hasTs) - Number(a.hasTs)) || (b.keyCount - a.keyCount) || (b.mtime - a.mtime));
+  return results[0];
+}
+
+export async function probeAuthusers(
+  cookie,
+  { maxSlots = 10, origin = PROTO.origin, timeoutMs = 20000, bootstrapFn = bootstrapFromAgent } = {},
+) {
+  const first = await bootstrapFn(cookie, { authuser: '0', origin, timeoutMs }).catch(() => null);
+  if (!first || first.authStatus !== 'ok') return [];
+  const found = [first];
+  const seenAu = new Set([first.authuser]);
+  const seenIdent = new Set();
+  if (first.email || first.gaiaId) seenIdent.add(`${first.email.toLowerCase()}|${first.gaiaId}`);
+
+  const limit = Math.max(1, Math.min(maxSlots, 20));
+  for (let start = 1; start < limit; start += 4) {
+    const batch = [];
+    for (let i = start; i < Math.min(limit, start + 4); i++) batch.push(String(i));
+    const settled = await Promise.all(
+      batch.map(au => bootstrapFn(cookie, { authuser: au, origin, timeoutMs }).catch(() => null)),
+    );
+    let hitBoundary = false;
+    for (const rec of settled) {
+      if (!rec || rec.authStatus !== 'ok' || seenAu.has(rec.authuser)) {
+        hitBoundary = true;
+        break;
+      }
+      seenAu.add(rec.authuser);
+      const ident = `${rec.email.toLowerCase()}|${rec.gaiaId}`;
+      if ((rec.email || rec.gaiaId) && seenIdent.has(ident)) continue;
+      if (rec.email || rec.gaiaId) seenIdent.add(ident);
+      found.push(rec);
+    }
+    if (hitBoundary) break;
+  }
+  found.sort((a, b) => (Number(a.authuser) || 0) - (Number(b.authuser) || 0));
+  return found;
+}
+
+async function bootstrapWithEmailPin(cookie, disk, bootstrapFn) {
+  const targetAu = disk?.authuser || '0';
+  const primary = await bootstrapFn(cookie, { authuser: targetAu });
+  const wantEmail = String(disk?.email || '').trim().toLowerCase();
+  if (primary.authStatus === 'ok' && (!wantEmail || primary.email.toLowerCase() === wantEmail)) {
+    return primary;
+  }
+  // If Google multi-login slot order shifted in Chrome, re-locate the pinned email across /u/0..9.
+  if (wantEmail) {
+    const accounts = await probeAuthusers(cookie, { maxSlots: 10, bootstrapFn });
+    const matched = accounts.find(a => a.email.toLowerCase() === wantEmail);
+    if (matched) return matched;
+  }
+  return primary;
 }
 
 export async function refreshAuthSingleflight(
@@ -599,17 +645,25 @@ export async function refreshAuthSingleflight(
       return { refreshed: false, reason: 'cooldown', auth: disk };
     }
     if (!autoRefresh) return { refreshed: false, reason: 'disabled', auth: disk };
-    if (!harvestFn && !hasCdpProfile(p.profileDir)) {
-      return { refreshed: false, reason: 'no_profile', auth: disk };
-    }
     writeFileSync(p.refreshMeta, String(Date.now()), { mode: 0o600 });
-    const cookie = harvestFn
-      ? await harvestFn(p.profileDir)
-      : await harvestCdpCookies(p.profileDir, { headless: true, browser, authuser: disk?.authuser || '0', timeoutMs });
-    const next = await bootstrapFn(cookie, { authuser: disk?.authuser || '0' });
+
+    let cookie;
+    let source = disk?.source || null;
+    if (harvestFn) {
+      cookie = await harvestFn(p.dataDir);
+    } else {
+      const extracted = extractBrowserCookies({
+        browser: disk?.source?.browser || browser,
+        profile: disk?.source?.profile || '',
+      });
+      cookie = extracted.cookie;
+      source = { browser: extracted.browser, profile: extracted.profile };
+    }
+    const next = await bootstrapWithEmailPin(cookie, disk, bootstrapFn);
     if (next.authStatus === 'ok') {
-      writeAuth(dataDir, next);
-      return { refreshed: true, reused: false, auth: next };
+      const saved = { ...next, ...(source ? { source } : {}) };
+      writeAuth(dataDir, saved);
+      return { refreshed: true, reused: false, auth: saved };
     }
     if (disk) writeAuth(dataDir, { ...disk, authStatus: 'expired' });
     return { refreshed: false, reason: 'expired', auth: next };
@@ -618,12 +672,24 @@ export async function refreshAuthSingleflight(
   }
 }
 
-const AUTH_LOGIN_USAGE = 'Usage: gemini-run-mcp auth login [--authuser <n>]';
-const AUTH_REFRESH_USAGE = 'Usage: gemini-run-mcp auth refresh [--authuser <n>]';
+const AUTH_LOGIN_USAGE = 'Usage: gemini-run-mcp auth login [--browser <name>] [--profile <name>] [--authuser <n>]';
+const AUTH_REFRESH_USAGE = 'Usage: gemini-run-mcp auth refresh [--browser <name>] [--profile <name>] [--authuser <n>]';
 const AUTH_IMPORT_USAGE = 'Usage: gemini-run-mcp auth import --cookie <path|-> | --from-agx [account] [--authuser <n>]';
 
 function isValidAuthuser(v) {
   return typeof v === 'string' && /^\d+$/.test(v);
+}
+
+function parseFlagValue(args, i, flag, usage) {
+  const arg = args[i];
+  const prefix = `${flag}=`;
+  const hasEq = arg.startsWith(prefix);
+  const val = hasEq ? arg.slice(prefix.length) : args[i + 1];
+  if (!val || (!hasEq && val.startsWith('-'))) {
+    console.error(`Missing value for ${flag}\n${usage}`);
+    return { ok: false };
+  }
+  return { ok: true, value: val, nextIndex: hasEq ? i : i + 1 };
 }
 
 function parseAuthuserFlag(args, i, usage) {
@@ -637,6 +703,18 @@ function parseAuthuserFlag(args, i, usage) {
   return { ok: true, value: val, nextIndex: hasEq ? i : i + 1 };
 }
 
+function pickDefaultAccount(accounts, prev) {
+  if (prev?.email) {
+    const byEmail = accounts.find(a => a.email.toLowerCase() === prev.email.toLowerCase());
+    if (byEmail) return byEmail;
+  }
+  if (prev?.authuser) {
+    const byAu = accounts.find(a => a.authuser === prev.authuser);
+    if (byAu) return byAu;
+  }
+  return [...accounts].sort((a, b) => (b.models.length - a.models.length) || (Number(a.authuser) - Number(b.authuser)))[0];
+}
+
 export async function runAuthCli(argv, config = {}) {
   const [sub = 'status', ...rest] = argv;
   const dataDir = config.dataDir;
@@ -647,7 +725,8 @@ export async function runAuthCli(argv, config = {}) {
       console.log('Not authenticated. Run `gemini-run-mcp auth login` or `auth import`.');
       return 1;
     }
-    console.log(`Email: ${a.email || '(unknown)'} (authuser=${a.authuser || '0'})`);
+    const src = a.source ? ` via ${a.source.browser} (${a.source.profile})` : '';
+    console.log(`Email: ${a.email || '(unknown)'} (authuser=${a.authuser || '0'}${src})`);
     console.log(`Status: ${a.authStatus}`);
     console.log(`Updated: ${a.updatedAt ? new Date(a.updatedAt).toISOString() : '-'}`);
     console.log(`Models (${a.models?.length || 0}):`);
@@ -657,9 +736,11 @@ export async function runAuthCli(argv, config = {}) {
     return a.authStatus === 'ok' ? 0 : 1;
   }
   if (sub === 'login' || sub === 'refresh') {
-    const headless = sub === 'refresh';
-    const usage = headless ? AUTH_REFRESH_USAGE : AUTH_LOGIN_USAGE;
+    const isRefresh = sub === 'refresh';
+    const usage = isRefresh ? AUTH_REFRESH_USAGE : AUTH_LOGIN_USAGE;
     let explicitAuthuser = null;
+    let browser = '';
+    let profile = '';
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
       if (arg === '--authuser' || arg.startsWith('--authuser=')) {
@@ -667,37 +748,77 @@ export async function runAuthCli(argv, config = {}) {
         if (!parsed.ok) return 1;
         explicitAuthuser = parsed.value;
         i = parsed.nextIndex;
+      } else if (arg === '--browser' || arg.startsWith('--browser=')) {
+        const parsed = parseFlagValue(rest, i, '--browser', usage);
+        if (!parsed.ok) return 1;
+        browser = parsed.value;
+        i = parsed.nextIndex;
+      } else if (arg === '--profile' || arg.startsWith('--profile=')) {
+        const parsed = parseFlagValue(rest, i, '--profile', usage);
+        if (!parsed.ok) return 1;
+        profile = parsed.value;
+        i = parsed.nextIndex;
       } else {
         console.error(`Unknown argument: ${arg}\n${usage}`);
         return 1;
       }
     }
-    if (headless && !hasCdpProfile(p.profileDir)) {
-      console.error('No CDP profile found. Run `gemini-run-mcp auth login` first.');
-      return 1;
-    }
+
     const prev = readAuth(dataDir);
-    const initialAuthuser = explicitAuthuser ?? (headless ? (prev?.authuser || '0') : (hasCdpProfile(p.profileDir) ? (prev?.authuser || '0') : '0'));
-    if (!headless) {
-      await launchInteractiveLogin(p.profileDir, { browser: config.browser || '', authuser: initialAuthuser });
-    }
-    let detectedAuthuser = '';
-    const cookie = await harvestCdpCookies(p.profileDir, {
-      headless: true,
-      browser: config.browser || '',
-      authuser: initialAuthuser,
-      timeoutMs: 35000,
-      onAuthuser: explicitAuthuser === null ? au => { detectedAuthuser = au; } : undefined,
+    const extracted = extractBrowserCookies({
+      browser: browser || (isRefresh ? prev?.source?.browser : '') || config.browser || '',
+      profile: profile || (isRefresh ? prev?.source?.profile : '') || '',
     });
-    const resolvedAuthuser = explicitAuthuser ?? (detectedAuthuser || initialAuthuser);
-    const next = await bootstrapFromAgent(cookie, { authuser: resolvedAuthuser });
+    const source = { browser: extracted.browser, profile: extracted.profile };
+
+    let next;
+    if (explicitAuthuser !== null) {
+      next = await bootstrapFromAgent(extracted.cookie, { authuser: explicitAuthuser });
+    } else if (isRefresh && prev) {
+      next = await bootstrapWithEmailPin(extracted.cookie, prev, bootstrapFromAgent);
+    } else {
+      const accounts = await probeAuthusers(extracted.cookie);
+      if (!accounts.length) {
+        console.error(`No active Gemini session found in ${source.browser} (${source.profile}). Sign in at https://gemini.google.com first.`);
+        return 1;
+      }
+      if (accounts.length === 1) {
+        next = accounts[0];
+      } else {
+        const def = pickDefaultAccount(accounts, prev);
+        console.log(`Found ${accounts.length} Gemini accounts in ${source.browser} (${source.profile}):`);
+        for (const a of accounts) {
+          const mark = a.authuser === def.authuser ? '*' : ' ';
+          const list = a.models.map(m => m.displayName).join(', ') || 'none';
+          console.log(` ${mark} [${a.authuser}] ${a.email} (${list})`);
+        }
+        if (process.stdin.isTTY) {
+          const rl = createInterface({ input: process.stdin, output: process.stdout });
+          try {
+            const ans = (await rl.question(`Select authuser [${def.authuser}]: `)).trim();
+            next = ans ? accounts.find(a => a.authuser === ans) : def;
+            if (!next) {
+              console.error(`Invalid authuser "${ans}". Available: ${accounts.map(a => a.authuser).join(', ')}`);
+              return 1;
+            }
+          } finally {
+            rl.close();
+          }
+        } else {
+          next = def;
+          console.log(`Selected [${next.authuser}] ${next.email} (pass --authuser <n> to choose another).`);
+        }
+      }
+    }
+
     if (next.authStatus !== 'ok') {
-      if (headless && prev) writeAuth(dataDir, { ...prev, authStatus: 'expired' });
+      if (isRefresh && prev) writeAuth(dataDir, { ...prev, authStatus: 'expired' });
       console.error('Bootstrap failed: session is not logged in (missing SNlM0e/email/XSRF).');
       return 1;
     }
-    writeAuth(dataDir, next);
-    console.log(`Authenticated as ${next.email} (${next.models.length} models).`);
+    const saved = { ...next, source };
+    writeAuth(dataDir, saved);
+    console.log(`Authenticated as ${saved.email} (authuser=${saved.authuser}, ${saved.models.length} models) from ${source.browser} (${source.profile}).`);
     return 0;
   }
   if (sub === 'import') {

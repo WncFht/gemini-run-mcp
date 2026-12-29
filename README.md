@@ -10,7 +10,7 @@
 - **零抄写投喂本地文件与多模态**：直接传本地路径 `files`（代码、截图、PDF、音视频）和 `gitDiff`，由 MCP 服务端直读磁盘投喂，主模型无需把文件内容抄进上下文。
 - **极简纯 HTTP 架构（Submit-then-Poll）**：零 `curl`、零第三方依赖，全程仅用 Node.js 原生 `fetch()`。提交任务 3 秒拿到路由坐标即断流，后续由云端权威快照（`hNvQHb`）单源轮询收割，彻底规避长连接 O(N²) 流量积压与断尾问题（26k 字长报告流量从 30 MB 降至 ~1 MB）。
 - **子智能体自收敛与云端真取消**：内置 `GOAL_STATUS` 与不可变根锚点追踪，自动等待并行子智能体与系统续写链完全收敛；`gemini_cancel` 调用官方 `stopGeneration` 接口直接停掉云端任务，即便跨窗口或 MCP 重启后依然生效。
-- **网页端双向接力 & 单账号无感续期**：每次调用返回 `webUrl`（也可把网页 `c_...` 会话传给 `sessionId` 继续推进）；原生 CDP 登录维护独立浏览器目录，Cookie 过期自动无头刷新。
+- **网页端双向接力 & 直读浏览器无感续期**：每次调用返回 `webUrl`（也可把网页 `c_...` 会话传给 `sessionId` 继续推进）；通过 Node.js 内置 `node:sqlite` + 系统钥匙串直读本机 Chrome 等浏览器已登录的 `.google.com` 白名单会话（无需另开窗口重复登录，彻底避开 Google 风控拦截），过期 25ms 无感自动续期。
 
 ## 订阅、可用模型与思考强度
 
@@ -49,23 +49,24 @@ cp config.example.json config.json
 npm link   # 注册全局命令 gemini-run-mcp 与 gemini-run-wait
 ```
 
-完成账号登录：
+完成账号同步（只需在日常 Chrome / Brave / Edge / Arc 里已登录 [gemini.google.com](https://gemini.google.com)，无需重复登录）：
 
 ```bash
-# 推荐：打开专用浏览器登录 Google（保存独立 CDP Profile，后续过期自动无头续期）
+# 自动读取本机浏览器登录态；若有多账号（/u/0、/u/1...）会列出并选择
 gemini-run-mcp auth login
 
-# 若 Chrome 同浏览器下登录了多个 Google 账号，可用 --authuser <n> 指定槽位（如 /u/1/）
+# 指定浏览器、Profile 或 Google 多账号槽位（如 /u/1/）
 gemini-run-mcp auth login --authuser 1
+gemini-run-mcp auth login --browser chrome --profile Default --authuser 1
 
-# 或直接导入现成 Cookie 文件 / 从旧 agx 迁移（同样支持 --authuser <n>）
+# 或手动导入现成 Cookie 文件 / 从旧 agx 迁移
 gemini-run-mcp auth import --cookie /path/to/cookie.txt --authuser 0
 gemini-run-mcp auth import --from-agx <account> --authuser 1
 
 # 查看当前登录状态与该账号实时可用模型
 gemini-run-mcp auth status
 
-# 手动无头刷新 Cookie（依赖已建立的 CDP Profile）
+# 手动从浏览器重新同步最新 Cookie（自动按已绑定邮箱锁定槽位）
 gemini-run-mcp auth refresh
 ```
 
@@ -115,7 +116,7 @@ gemini-run-mcp auth refresh
 | `defaultReasoningEffort` | `"high"` | 默认思考强度（`low` / `medium` / `high` / `auto`） |
 | `maxConcurrent` | `3` | 跨窗口共享的最大并行任务数 |
 | `proxy` | `""` | 代理地址（留空自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`） |
-| `autoRefresh` | `true` | Cookie 过期时自动无头刷新（需先跑过 `auth login`） |
+| `autoRefresh` | `true` | Cookie 过期时自动从本机浏览器重新同步最新会话（macOS 首次需在系统钥匙串弹窗点“始终允许”） |
 
 ## 测试
 
