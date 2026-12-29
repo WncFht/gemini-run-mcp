@@ -431,6 +431,44 @@ async function killProcessGroup(proc) {
   if (proc.exitCode === null) sig('SIGKILL');
 }
 
+async function launchInteractiveLogin(profileDir, { browser = '', authuser = '0' } = {}) {
+  const binary = findChromiumBinary(browser);
+  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  // Launch a normal browser without --remote-debugging-port so accounts.google.com
+  // never rejects sign-in as an insecure/automated browser.
+  const args = [
+    `--user-data-dir=${profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+  ];
+  if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
+    args.push('--no-sandbox');
+  }
+  args.push(buildAgentPageUrl(authuser, '/agent', PROTO.origin));
+  const proc = spawn(binary, args, { detached: true, stdio: 'ignore' });
+  console.log('Opened a clean browser window. Sign in to Gemini, then quit the browser (Cmd+Q) or press Enter here to finish.');
+  await new Promise((resolvePromise, reject) => {
+    let settled = false;
+    const done = fn => arg => {
+      if (settled) return;
+      settled = true;
+      if (process.stdin.isTTY) {
+        process.stdin.off('data', onEnter);
+        process.stdin.pause();
+      }
+      fn(arg);
+    };
+    const onEnter = () => { done(resolvePromise)(); };
+    if (process.stdin.isTTY) {
+      process.stdin.resume();
+      process.stdin.once('data', onEnter);
+    }
+    proc.once('error', done(err => reject(new Error(`Failed to launch browser: ${err.message}`))));
+    proc.once('close', done(() => resolvePromise()));
+  });
+  await killProcessGroup(proc);
+}
+
 export async function harvestCdpCookies(
   profileDir,
   { headless = true, browser = '', authuser = '0', timeoutMs = 35000, onAuthuser } = {},
@@ -639,16 +677,19 @@ export async function runAuthCli(argv, config = {}) {
       return 1;
     }
     const prev = readAuth(dataDir);
-    const initialAuthuser = explicitAuthuser ?? (prev?.authuser || '0');
+    const initialAuthuser = explicitAuthuser ?? (headless ? (prev?.authuser || '0') : (hasCdpProfile(p.profileDir) ? (prev?.authuser || '0') : '0'));
+    if (!headless) {
+      await launchInteractiveLogin(p.profileDir, { browser: config.browser || '', authuser: initialAuthuser });
+    }
     let detectedAuthuser = '';
     const cookie = await harvestCdpCookies(p.profileDir, {
-      headless,
+      headless: true,
       browser: config.browser || '',
       authuser: initialAuthuser,
-      timeoutMs: headless ? 35000 : 180000,
-      onAuthuser: !headless && explicitAuthuser === null ? au => { detectedAuthuser = au; } : undefined,
+      timeoutMs: 35000,
+      onAuthuser: explicitAuthuser === null ? au => { detectedAuthuser = au; } : undefined,
     });
-    const resolvedAuthuser = explicitAuthuser ?? (detectedAuthuser || prev?.authuser || '0');
+    const resolvedAuthuser = explicitAuthuser ?? (detectedAuthuser || initialAuthuser);
     const next = await bootstrapFromAgent(cookie, { authuser: resolvedAuthuser });
     if (next.authStatus !== 'ok') {
       if (headless && prev) writeAuth(dataDir, { ...prev, authStatus: 'expired' });
