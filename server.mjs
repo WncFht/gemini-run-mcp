@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readAuth, refreshAuthSingleflight, runAuthCli } from './auth.mjs';
 import { prepareTurnContext } from './context.mjs';
-import { buildWebUrl, formatErrorCode, MODE_CATEGORY, resolveModelAndEffort } from './protocol.mjs';
+import { buildWebUrl, formatErrorCode, resolveModelAndEffort } from './protocol.mjs';
 import { cloudSessionPattern, isOwnerDead, isRouted, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
 import * as store from './store.mjs';
 import { AuthExpiredError, configureProxy, executeTurn, scottyUpload, stopTurn } from './transport.mjs';
@@ -41,7 +41,7 @@ const tools = [
     sessionId: { ...runSessionSchema, description: 'Reuse g_... (or cloud c_...) for follow-ups/re-reviews so prior context stays in memory — pass only gitDiff or re-pass files[] (only modified files re-send).' },
     label: { type: 'string', maxLength: 80 },
     waitMs: integer(0, c.maxWaitMs, 0),
-    timeoutMs: { ...integer(1, c.maxTimeoutMs), description: `Limit in ms (defaults: helium 120s, neon 600s, carbon 1200s; max ${c.maxTimeoutMs}).` },
+    timeoutMs: { ...integer(1, c.maxTimeoutMs, c.timeoutMs), description: 'Optional wall-clock limit in ms (timeout attempts cloud stop).' },
   }, ['prompt']),
   tool('gemini_wait', `Snapshot or wait for runs. Prefer targets for exact (sessionId, runId) pairs. Inline output shares ${c.maxBatchInlineChars} chars (${c.maxInlineOutputChars} max each); read outputPath if truncated.`, {
     targets: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'object', properties: { sessionId: sidSchema, runId: { type: 'string', pattern: runIdPattern.source } }, required: ['sessionId', 'runId'], additionalProperties: false } },
@@ -124,11 +124,11 @@ function tick(ms, signal) {
   });
 }
 
-function defaultTimeoutForModel({ modeCategoryNum: cat } = {}) {
-  if (cat === MODE_CATEGORY.fast || cat === MODE_CATEGORY['flash-lite']) return Math.min(120_000, c.maxTimeoutMs);
-  if (cat === MODE_CATEGORY.ultra) return Math.min(1_200_000, c.maxTimeoutMs);
-  if (cat === MODE_CATEGORY.pro || cat === MODE_CATEGORY.thinking) return Math.min(600_000, c.maxTimeoutMs);
-  return Math.min(c.timeoutMs, c.maxTimeoutMs);
+function tryStopCloud(auth, resumeToken, timeoutMs = Math.max(5000, c.cancelWaitMs)) {
+  if (!resumeToken || !auth?.cookie) return Promise.resolve(false);
+  return stopTurn(auth, resumeToken, { timeoutMs })
+    .then(r => Boolean(r.stopped))
+    .catch(() => false);
 }
 
 function resolveCwd(requestedCwd, fallbackCwd) {
@@ -173,6 +173,7 @@ function projectItem(s, includeOutput, budget) {
     ...(s.blockingCard ? { blockingCard: s.blockingCard } : {}),
     ...(s.finishedAt ? { finishedAt: s.finishedAt, outputPath: s.outputPath, totalChars: s.totalChars } : {}),
     ...(s.preview && (s.status === 'running' || !includeOutput) ? { preview: s.preview } : {}),
+    ...(typeof s.cloudStopped === 'boolean' ? { cloudStopped: s.cloudStopped } : {}),
     ...(s.error ? { error: s.error } : {}),
     ...(s.errorCode ? { errorCode: s.errorCode } : {}),
   };
@@ -280,7 +281,14 @@ function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null
             result = { status: 'failed', error: `Gemini RPC error (${state.errorCode}).`, fullText: latestText };
           } else if (res.timedOut) {
             state.errorCode = 'timeout';
-            result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
+            if (state.resumeToken) {
+              const cloudStopped = await tryStopCloud(curAuth, state.resumeToken);
+              state.cloudStopped = cloudStopped;
+              const warn = cloudStopped ? '' : ' Cloud stop unconfirmed; wait or start a new session before retrying.';
+              result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.${warn}`, fullText: latestText };
+            } else {
+              result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
+            }
           } else if (res.phase === 'FAILED') result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
           else if (!latestText.trim()) {
             state.errorCode = res.done || res.emptyResponse ? 'empty_response' : 'incomplete_turn';
@@ -342,7 +350,7 @@ function maybeTakeover(state) {
     Object.assign(fresh, { ownerPid: process.pid, takeover: true, phase: 'POLLING', updatedAt: Date.now() });
     store.save(fresh);
     const modelSpec = { modeCategoryNum: fresh.modeCategoryNum ?? 0, thinkingNum: fresh.thinkingNum ?? 0, requestedModel: fresh.model || 'auto' };
-    launchWorker({ state: fresh, auth, prompt: '', modelSpec, timeoutMs: fresh.timeoutMs || defaultTimeoutForModel(modelSpec), unlock, releaseSlot: null, takeover: true });
+    launchWorker({ state: fresh, auth, prompt: '', modelSpec, timeoutMs: fresh.timeoutMs || c.timeoutMs, unlock, releaseSlot: null, takeover: true });
     transferred = true;
     return fresh;
   } finally { if (!transferred) unlock(); }
@@ -386,7 +394,7 @@ async function run(a, signal) {
 
     const cwd = resolveCwd(a.cwd, prev?.cwd);
     const modelSpec = resolveModelAndEffort(a.model ?? prev?.model ?? c.defaultModel ?? 'auto', a.reasoningEffort ?? prev?.reasoningEffort ?? c.defaultReasoningEffort ?? 'high', auth.models || []);
-    const timeoutMs = Math.min(c.maxTimeoutMs, a.timeoutMs ?? defaultTimeoutForModel(modelSpec));
+    const timeoutMs = Math.min(c.maxTimeoutMs, a.timeoutMs ?? c.timeoutMs);
     if (closing) throw new Error('Server shutting down');
 
     releaseSlot = store.acquireSlotLock();
@@ -444,10 +452,7 @@ async function run(a, signal) {
     if (prev) store.remember(prev);
     store.clearAbortRequest(sessionId, runId);
     store.save(state);
-    const limitMin = Math.max(1, Math.min(10, Math.round(timeoutMs / 60_000)));
-    const turnNote = `[Turn limit: ~${limitMin} min hard wall-clock cap (timeout discards all output). Always return your completed or partial result before the limit; if unfinished, list what remains for the next turn.]`;
-    const fullPrompt = `${ctx.inlineText ? `${ctx.inlineText}\n\n` : ''}${a.prompt}\n\n${turnNote}`;
-    launchWorker({ state, auth, prompt: fullPrompt, attachments: ctx.attachments, sentHashes: ctx.sentHashes, modelSpec, timeoutMs, unlock, releaseSlot });
+    launchWorker({ state, auth, prompt: ctx.inlineText ? `${ctx.inlineText}\n\n${a.prompt}` : a.prompt, attachments: ctx.attachments, sentHashes: ctx.sentHashes, modelSpec, timeoutMs, unlock, releaseSlot });
     transferred = true;
 
     if (a.waitMs) {
@@ -508,12 +513,7 @@ async function cancel(a) {
     store.requestAbort(s.sessionId, s.runId);
     workers.get(s.runId)?.controller.abort('cancel');
     if (s.resumeToken && auth?.cookie) {
-      stopPromises.set(
-        s.runId,
-        stopTurn(auth, s.resumeToken, { timeoutMs: stopTimeoutMs })
-          .then(r => Boolean(r.stopped))
-          .catch(() => false),
-      );
+      stopPromises.set(s.runId, tryStopCloud(auth, s.resumeToken, stopTimeoutMs));
     }
   }
   const deadline = performance.now() + c.cancelWaitMs;

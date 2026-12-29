@@ -1714,7 +1714,7 @@ test('server integration: MCP stdio, aliases, full-slot hNvQHb takeover, cloud s
     assert.equal(cAlready.items[0].status, 'already-terminal');
     assert.ok(!('cloudStopped' in cAlready.items[0]));
 
-    // 4) Paired parent coordinate inheritance across an unrouted failure.
+    // 4) Paired parent coordinate inheritance across an unrouted failure + verbatim prompt (no injection).
     const t1 = await a.call('gemini_run', { cwd: ws, prompt: 'turn1', waitMs: 5000 });
     assert.equal(t1.status, 'completed');
     const t1Disk = readRunReadOnly(data, t1.sessionId, t1.runId);
@@ -1724,13 +1724,20 @@ test('server integration: MCP stdio, aliases, full-slot hNvQHb takeover, cloud s
     assert.equal(t2.status, 'failed');
     const t3 = await a.call('gemini_run', { cwd: ws, sessionId: t1.sessionId, prompt: 'turn3', waitMs: 5000 });
     assert.equal(t3.status, 'completed');
-    const t3Req = cloud.capturedRequests.find(r => r.prompt.startsWith('turn3'));
-    assert.match(t3Req.prompt, /\[Turn limit: ~\d+ min hard wall-clock cap/);
+    const t3Req = cloud.capturedRequests.find(r => r.prompt === 'turn3');
+    assert.ok(t3Req, 'prompt must be sent verbatim without injected notes');
     assert.deepEqual(t3Req.identifiers, {
       conversationId: t1Disk.conversationId,
       parentRequestId: t1Disk.requestId,
       parentResponseId: t1Disk.responseId,
     });
+
+    // 4b) Explicit short timeout on routed turn calls stopTurn and exposes cloudStopped=true.
+    const stopsBeforeTo = cloud.stopTokens.length;
+    const timedOut = await a.call('gemini_run', { cwd: ws, prompt: '[HANG_ROUTED] short-timeout', timeoutMs: 250, waitMs: 5000 });
+    assert.equal(timedOut.status, 'timeout');
+    assert.equal(timedOut.cloudStopped, true);
+    assert.equal(cloud.stopTokens.length, stopsBeforeTo + 1);
 
     // 5) SIGTERM graceful shutdown: unrouted -> failed; routed -> stays running + coords + ownerPid:null, no stopGeneration.
     const cShut = connectMcp({ env, nodeArgs });
