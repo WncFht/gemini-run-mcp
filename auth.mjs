@@ -26,6 +26,7 @@ import {
   buildAgentPageUrl,
   buildRpcEndpoints,
   normalizeRpcPrefix,
+  parseValidXsrfToken,
 } from './protocol.mjs';
 
 const GOOGLE_COOKIE_WHITELIST = new Set([
@@ -55,7 +56,15 @@ const LINUX_BROWSERS = {
 
 const WEBKIT_EPOCH_OFFSET_US = 11644473600000000n;
 const AES_CBC_IV = Buffer.alloc(16, 0x20);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const sleep = (ms, signal = null, { unref = false } = {}) => {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    if (unref) timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+};
 
 const perlLock =
   'use Fcntl ":flock"; use Errno; open(my $f, "<&=", 3) or exit 2; exit(flock($f, LOCK_EX()|LOCK_NB()) ? 0 : ($!{EWOULDBLOCK} || $!{EAGAIN} ? 1 : 2));';
@@ -143,12 +152,12 @@ function parseWizGlobalData(html) {
   throw new Error('Unterminated window.WIZ_global_data JSON.');
 }
 
-async function fetchModels(cookie, { bl, fSid, snlm0e, rpcPrefix, authuser, origin, timeoutMs }) {
+async function fetchModels(cookie, { bl, fSid, snlm0e, rpcPrefix, authuser, origin, timeoutMs, signal = null }) {
   const { res, entries } = await batchexecutePost(
     'otAQ7b',
     '[]',
     { cookie, bl, fSid, snlm0e, rpcPrefix, authuser },
-    { origin, timeoutMs },
+    { origin, timeoutMs, signal },
   );
   if (!res.ok) return [];
   const models = [];
@@ -184,8 +193,9 @@ async function fetchModels(cookie, { bl, fSid, snlm0e, rpcPrefix, authuser, orig
 
 export async function bootstrapFromAgent(
   cookie,
-  { authuser = '0', timeoutMs = 25000, origin = PROTO.origin } = {},
+  { authuser = '0', timeoutMs = 25000, origin = PROTO.origin, signal = null } = {},
 ) {
+  const mkSignal = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
   const cleanCookie = String(cookie || '').trim().replace(/^cookie:\s*/i, '');
   const effOrigin = String(origin || PROTO.origin).replace(/\/+$/, '');
   const expectedHost = new URL(effOrigin).host.toLowerCase();
@@ -193,7 +203,7 @@ export async function bootstrapFromAgent(
   const res = await fetch(pageUrl, {
     headers: { Cookie: cleanCookie, 'User-Agent': PROTO.userAgent },
     redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: mkSignal(),
   });
   const finalHost = new URL(res.url || pageUrl).host.toLowerCase();
   if (finalHost && finalHost !== expectedHost) {
@@ -219,26 +229,35 @@ export async function bootstrapFromAgent(
   const { xsrfUrl } = buildRpcEndpoints(rpcPrefix, effOrigin);
   let xsrfValid = false;
   let graphqlXsrf = '';
-  try {
-    const xr = await fetch(xsrfUrl, {
-      headers: { Accept: 'text/plain', Cookie: cleanCookie, 'User-Agent': PROTO.userAgent },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const tok = (await xr.text()).trim();
-    if (xr.status === 200 && tok && !tok.startsWith('<') && !/[\r\n]/.test(tok) && tok.length <= 512) {
+  const xr = await fetch(xsrfUrl, {
+    headers: { Accept: 'text/plain', Cookie: cleanCookie, 'User-Agent': PROTO.userAgent },
+    signal: mkSignal(),
+  });
+  if (xr.status === 401 || xr.status === 403) {
+    try { await xr.body?.cancel(); } catch { /* ignore */ }
+    xsrfValid = false;
+  } else if (xr.status !== 200) {
+    try { await xr.body?.cancel(); } catch { /* ignore */ }
+    throw new Error(`XSRF check failed with HTTP ${xr.status}`);
+  } else {
+    const ct = xr.headers.get('content-type') || '';
+    const tok = parseValidXsrfToken(await xr.text(), ct);
+    if (tok) {
       xsrfValid = true;
       graphqlXsrf = tok;
     }
-  } catch {
-    xsrfValid = false;
   }
 
   // Expired cookies can still return HTTP 200 anonymous /agent HTML with 1 Auto model.
   const loggedIn = Boolean(snlm0e && (email || gaiaId) && xsrfValid);
+  if (signal?.aborted) throw new Error('Bootstrap aborted.');
   const models = loggedIn
     ? await fetchModels(cleanCookie, {
-        bl, fSid, snlm0e, rpcPrefix, authuser: resolvedAuthuser, origin: effOrigin, timeoutMs,
-      }).catch(() => [])
+        bl, fSid, snlm0e, rpcPrefix, authuser: resolvedAuthuser, origin: effOrigin, timeoutMs, signal,
+      }).catch(err => {
+        if (signal?.aborted) throw err;
+        return [];
+      })
     : [];
 
   return {
@@ -623,15 +642,22 @@ export async function refreshAuthSingleflight(
     minCooldownMs = 10_000,
     harvestFn = null,
     bootstrapFn = bootstrapFromAgent,
+    signal = null,
   } = {},
 ) {
+  if (signal?.aborted) return { refreshed: false, reason: 'aborted', auth: readAuth(dataDir) };
   const p = authPaths(dataDir);
   mkdirSync(p.dataDir, { recursive: true, mode: 0o700 });
   const deadline = Date.now() + timeoutMs;
   let unlock = acquireFileLock(p.refreshLock);
-  while (!unlock && Date.now() < deadline) {
-    await sleep(150);
+  while (!unlock && Date.now() < deadline && !signal?.aborted) {
+    await sleep(Math.min(50, Math.max(1, deadline - Date.now())), signal);
+    if (signal?.aborted) break;
     unlock = acquireFileLock(p.refreshLock);
+  }
+  if (signal?.aborted) {
+    unlock?.();
+    return { refreshed: false, reason: 'aborted', auth: readAuth(dataDir) };
   }
   if (!unlock) return { refreshed: false, reason: 'lock_timeout', auth: readAuth(dataDir) };
 
@@ -659,7 +685,10 @@ export async function refreshAuthSingleflight(
       cookie = extracted.cookie;
       source = { browser: extracted.browser, profile: extracted.profile };
     }
-    const next = await bootstrapWithEmailPin(cookie, disk, bootstrapFn);
+    if (signal?.aborted) return { refreshed: false, reason: 'aborted', auth: disk };
+    const next = await bootstrapWithEmailPin(cookie, disk, (value, opts) =>
+      bootstrapFn(value, { ...opts, signal }));
+    if (signal?.aborted) return { refreshed: false, reason: 'aborted', auth: disk };
     if (next.authStatus === 'ok') {
       const saved = { ...next, ...(source ? { source } : {}) };
       writeAuth(dataDir, saved);

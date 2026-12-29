@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync,
   readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { acquireFileLock, atomicWriteJson } from './auth.mjs';
-import { defaultDataDir, isOwnerDead, isPidAlive, isRouted, readJsonIfExists as read } from './run-reader.mjs';
+import { defaultDataDir, TERMINAL_STATUSES, isRouted, readJsonIfExists as read } from './run-reader.mjs';
 export { assertReadableSessionsDir, isOwnerDead, isPidAlive, isRouted, readRunReadOnly, TERMINAL_STATUSES } from './run-reader.mjs';
 
 const defaults = {
@@ -38,8 +38,11 @@ export const id = prefix => prefix + '_' + randomBytes(8).toString('hex');
 
 const sessionFile = sid => join(dataDir, 'sessions', sid + '.json');
 const historyFile = rid => join(dataDir, 'outputs', rid + '.json');
+const pendingTerminalFile = rid => join(dataDir, 'outputs', rid + '.pending');
 export const outputFile = rid => join(dataDir, 'outputs', rid + '.md');
 export const abortFile = (sid, rid) => join(dataDir, 'sessions', `${sid}.abort.${rid}`);
+export const stopStateFile = (sid, rid) => join(dataDir, 'sessions', `${sid}.stop.${rid}.json`);
+export const stopLockFile = (sid, rid) => join(dataDir, 'sessions', `${sid}.stop.${rid}.lock`);
 const slots = Array.from({ length: maxConcurrent }, (_, i) => join(dataDir, 'slots', `slot-${i}.lock`));
 
 export function initializeStore() {
@@ -50,6 +53,9 @@ export function initializeStore() {
 }
 
 export const acquireSessionLock = sid => acquireFileLock(join(dataDir, 'sessions', sid + '.lock'));
+// Held from before publishing a running owner through the last worker write.
+export const acquireExecutionLock = sid => acquireFileLock(join(dataDir, 'sessions', sid + '.run.lock'));
+export const acquireStopLock = (sid, rid) => acquireFileLock(stopLockFile(sid, rid));
 export function acquireSlotLock() {
   for (const path of slots) {
     const release = acquireFileLock(path);
@@ -71,9 +77,61 @@ export function writeOutputSync(path, text = '') {
 export const session = sid => read(sessionFile(sid));
 export const save = state => atomicWriteJson(sessionFile(state.sessionId), state, 0o600);
 export const remember = state => atomicWriteJson(historyFile(state.runId), state, 0o600);
-export const requestAbort = (sid, rid) => atomicWriteJson(abortFile(sid, rid), { sessionId: sid, runId: rid, requestedAt: Date.now() }, 0o600);
+export function requestAbort(sid, rid) {
+  const path = abortFile(sid, rid);
+  if (existsSync(path)) return readAbortRequest(sid, rid);
+  const payload = { sessionId: sid, runId: rid, requestedAt: Date.now() };
+  try {
+    writeFileSync(path, JSON.stringify(payload, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    return payload;
+  } catch (err) {
+    if (err?.code === 'EEXIST') return readAbortRequest(sid, rid);
+    throw err;
+  }
+}
+export function readAbortRequest(sid, rid) {
+  try {
+    const data = read(abortFile(sid, rid));
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
 export const hasAbortRequest = (sid, rid) => existsSync(abortFile(sid, rid));
-export const clearAbortRequest = (sid, rid) => rmSync(abortFile(sid, rid), { force: true });
+export function clearAbortRequest(sid, rid) {
+  try { rmSync(abortFile(sid, rid), { force: true }); }
+  catch { /* best effort */ }
+}
+export function readStopState(sid, rid) {
+  try {
+    const data = read(stopStateFile(sid, rid));
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
+export function writeStopState(sid, rid, data) {
+  atomicWriteJson(stopStateFile(sid, rid), data, 0o600);
+}
+export function clearStopState(sid, rid) {
+  try { rmSync(stopStateFile(sid, rid), { force: true }); }
+  catch { /* best effort */ }
+}
+export const stopConfirmFallbackFile = rid => join(dataDir, 'outputs', `${rid}.stopped`);
+export const hasStopConfirmFallback = rid => existsSync(stopConfirmFallbackFile(rid));
+export function writeStopConfirmFallback(rid, verifiedTurn) {
+  atomicWriteJson(stopConfirmFallbackFile(rid), { runId: rid, stopConfirmed: true, verifiedTurn, confirmedAt: Date.now() }, 0o600);
+}
+export function readStopConfirmation(sid, rid) {
+  const state = readStopState(sid, rid);
+  if (state?.stopConfirmed === true) return state;
+  const fallback = hasStopConfirmFallback(rid) ? read(stopConfirmFallbackFile(rid)) : null;
+  return fallback?.stopConfirmed === true ? fallback : null;
+}
+export function clearStopConfirmFallback(rid) {
+  try { rmSync(stopConfirmFallbackFile(rid), { force: true }); }
+  catch { /* best effort */ }
+}
 
 export function sessionIds() {
   const dir = join(dataDir, 'sessions');
@@ -95,7 +153,12 @@ export function findSessionByConversationId(conversationId) {
 export const runningSessions = () => sessionIds().map(session).filter(s => s?.status === 'running');
 
 export function countActiveSlots() {
-  const active = runningSessions().filter(s => !s.takeover && s.ownerPid && isPidAlive(s.ownerPid)).length;
+  const active = runningSessions().filter(s => {
+    if (s.takeover || !s.ownerPid) return false;
+    const release = acquireExecutionLock(s.sessionId);
+    release?.();
+    return !release;
+  }).length;
   return Math.min(maxConcurrent, active);
 }
 
@@ -110,24 +173,54 @@ export function recentSessions(limit) {
     .slice(0, limit);
 }
 
-// Caller holds the session lock through output publication and metadata commits.
+// The history rename can succeed even if the subsequent session save never runs.
+export function terminalHistory({ sessionId, runId }) {
+  let history;
+  try { history = read(historyFile(runId)); }
+  catch (err) {
+    if (err.code === 'EISDIR') return null;
+    throw err;
+  }
+  return history?.sessionId === sessionId && history.runId === runId && TERMINAL_STATUSES.has(history.status)
+    ? history : null;
+}
+
+// The per-run Markdown rename is the publication point, even if history is still pending.
+function publishedPending({ sessionId, runId }) {
+  const pending = read(pendingTerminalFile(runId));
+  return pending?.sessionId === sessionId && existsSync(pending.outputPath) ? pending : null;
+}
+
+export function hasPublishedOutput(state) {
+  return Boolean(state.pendingTerminal?.outputWritten || terminalHistory(state) || publishedPending(state));
+}
+
+// Caller holds the execution lock through output publication and metadata commits.
 export function finish(state, status, error = '', fullText = null) {
   const path = state.outputPath || outputFile(state.runId);
+  const published = state.pendingTerminal?.outputWritten;
   let text = fullText;
-  if (text === null || text === undefined) {
+  if (text == null || (published && !text)) {
     text = existsSync(path) ? readFileSync(path, 'utf8') : (state.preview || '');
   }
-  writeOutputSync(path, text);
+  const abortExists = !published && hasAbortRequest(state.sessionId, state.runId);
+  const confirmation = readStopConfirmation(state.sessionId, state.runId);
+  let effStatus = published ? state.pendingTerminal.status : status;
+  let effError = (published ? state.pendingTerminal.error : error) || '';
+  if (abortExists && effStatus !== 'cancelled' && effStatus !== 'completed' && effStatus !== 'needs_input') {
+    effStatus = 'cancelled';
+    effError = 'Cancelled by user.';
+  }
   const now = Date.now();
   const terminal = {
     ...state,
-    status,
-    error: error || '',
+    status: effStatus,
+    error: effError,
     preview: text.slice(0, 240),
     outputChars: text.length,
     totalChars: text.length,
     outputPath: path,
-    phase: status,
+    phase: effStatus,
     ownerPid: null,
     takeover: false,
     finishedAt: now,
@@ -135,33 +228,79 @@ export function finish(state, status, error = '', fullText = null) {
     durationMs: now - state.startedAt,
     resumable: Boolean(state.conversationId),
   };
-  remember(terminal);
-  const currentState = session(state.sessionId);
-  if (!currentState || currentState.runId === state.runId) save(terminal);
-  clearAbortRequest(state.sessionId, state.runId);
+  delete terminal.commitFailed;
+  delete terminal.pendingTerminal;
+  if (effStatus === 'cancelled' || effStatus === 'completed' || effStatus === 'needs_input' || effStatus === 'stale') {
+    delete terminal.errorCode;
+  }
+  if (confirmation || terminal.cloudStopped === true) {
+    Object.assign(terminal, confirmation?.verifiedTurn);
+    terminal.cloudStopped = true;
+    terminal.pendingCloudStop = false;
+  } else if (['cancelled', 'timeout', 'failed'].includes(effStatus) && (terminal.resumeToken || isRouted(terminal))) {
+    terminal.cloudStopped = false;
+    terminal.pendingCloudStop = true;
+  }
+  if (!published) {
+    // Stage the full outcome beside the output so recovery also works if sessions/ is read-only.
+    atomicWriteJson(pendingTerminalFile(state.runId), terminal);
+    writeOutputSync(path, text);
+  }
+  try {
+    remember(terminal);
+    return commitSession(terminal);
+  } catch (err) {
+    // Freeze the actual outcome only after the Markdown rename succeeded.
+    state.pendingTerminal = { status: effStatus, error: effError, outputWritten: true, totalChars: text.length };
+    throw err;
+  }
+}
+
+function commitSession(terminal) {
+  const { sessionId, runId } = terminal;
+  const currentState = session(sessionId);
+  if (!currentState || currentState.runId === runId) save(terminal);
+  try { rmSync(pendingTerminalFile(runId), { force: true }); } catch { /* best effort */ }
+  clearAbortRequest(sessionId, runId);
+  if (!terminal.pendingCloudStop) {
+    clearStopState(sessionId, runId);
+    clearStopConfirmFallback(runId);
+  }
   return terminal;
 }
 
-// Guard against concurrent resume overwriting a newer runId; leave routed dead owners for hNvQHb takeover.
+// Caller owns execution. Restore published results before interpreting any abort marker.
 export function recover(state, expectedRunId = state?.runId) {
-  if (!state || state.status !== 'running') return state;
-  if (expectedRunId && state.runId !== expectedRunId) return state;
-  if (!isOwnerDead(state)) return state;
+  if (state?.status !== 'running' || state.runId !== expectedRunId) return state;
+  const history = terminalHistory(state);
+  if (history) return commitSession(history);
+  const published = publishedPending(state);
+  if (published) {
+    remember(published);
+    return commitSession(published);
+  }
+  const pending = state.pendingTerminal;
+  if (pending?.outputWritten && TERMINAL_STATUSES.has(pending.status)) {
+    const path = state.outputPath || outputFile(state.runId);
+    if (existsSync(path) && (statSync(path).size || !pending.totalChars)) {
+      return finish(state, pending.status, pending.error);
+    }
+    delete state.pendingTerminal;
+  }
+  if (hasAbortRequest(state.sessionId, state.runId)) {
+    if (state.resumeToken) return state;
+    return finish(state, 'cancelled', 'Cancelled by user (owner was offline).', state.preview || '');
+  }
   if (isRouted(state)) return state;
-  return finish(state, 'stale', 'Owner exited before turn was routed to Gemini.', state.preview || '');
+  const cleaned = { ...state };
+  delete cleaned.errorCode;
+  delete cleaned.commitFailed;
+  delete cleaned.pendingTerminal;
+  return finish(cleaned, 'stale', 'Owner exited before turn was routed to Gemini.', state.preview || '');
 }
 
 export function current(sid, rid) {
-  let state = session(sid);
-  if (state?.status === 'running' && (!rid || state.runId === rid) && isOwnerDead(state)) {
-    if (!isRouted(state)) {
-      const unlock = acquireSessionLock(sid);
-      if (unlock) {
-        try { state = recover(session(sid), rid || state.runId); }
-        finally { unlock(); }
-      }
-    }
-  }
+  const state = session(sid);
   return rid && state?.runId !== rid ? read(historyFile(rid)) : state;
 }
 

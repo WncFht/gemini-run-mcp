@@ -13,6 +13,7 @@ import {
   extractFrameSnapshot,
   formatErrorCode,
   parseHnvqhbResponse,
+  parseValidXsrfToken,
   resolveRpcPrefix,
 } from './protocol.mjs';
 
@@ -109,29 +110,43 @@ async function refreshXsrfToken(auth, { origin = PROTO.origin, timeoutMs = 15_00
     try { await res.body?.cancel(); } catch { /* ignore */ }
     throw new AuthExpiredError(`XSRF refresh HTTP ${res.status}`, { statusCode: res.status });
   }
-  if (res.status === 429 || res.status >= 500) {
+  if (res.status !== 200) {
     try { await res.body?.cancel(); } catch { /* ignore */ }
     throw new Error(`XSRF refresh HTTP ${res.status}`);
   }
-  const tok = (await res.text()).trim();
-  if (!res.ok || !tok || tok.startsWith('<') || /[\r\n]/.test(tok) || tok.length > 512) {
-    throw new AuthExpiredError(`XSRF refresh failed (HTTP ${res.status})`, { statusCode: res.status || 401 });
+  const ct = res.headers.get('content-type') || '';
+  const tok = parseValidXsrfToken(await res.text(), ct);
+  if (!tok) {
+    throw new AuthExpiredError(`XSRF refresh failed (HTTP ${res.status})`, { statusCode: 401 });
   }
   if (auth && typeof auth === 'object') auth.graphqlXsrf = tok;
   if (auth?.cookie) xsrfCache.set(xsrfCacheKey(auth, effOrigin), { from: prevXsrf, token: tok });
   return tok;
 }
 
-async function graphqlPost(url, body, auth, { extHeader = '', origin = PROTO.origin, timeoutMs = 20_000, signal } = {}) {
+async function graphqlPost(
+  url,
+  body,
+  auth,
+  { extHeader = '', origin = PROTO.origin, timeoutMs = 20_000, signal, preSendSignal, checkCancelled, onDispatch, onDispatchReset } = {},
+) {
   const effOrigin = String(origin).replace(/\/+$/, '');
   const authuser = String(auth?.authuser || '0').trim() || '0';
   const deadline = Date.now() + timeoutMs;
   const rem = () => Math.max(1000, deadline - Date.now());
+  const prepSignal = signal && preSendSignal
+    ? AbortSignal.any([signal, preSendSignal])
+    : (preSendSignal || signal);
+  const checkNotCancelled = () => {
+    if (preSendSignal?.aborted) throw (preSendSignal.reason instanceof Error ? preSendSignal.reason : new Error('aborted'));
+    if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+    if (checkCancelled?.()) throw new Error('aborted');
+  };
   const send = xsrf => {
     const reqSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(rem())])
       : AbortSignal.timeout(rem());
-    return fetch(url, {
+    const init = {
       method: 'POST',
       headers: {
         Origin: effOrigin,
@@ -145,16 +160,27 @@ async function graphqlPost(url, body, auth, { extHeader = '', origin = PROTO.ori
       },
       body,
       signal: reqSignal,
-    });
+    };
+    onDispatch?.();
+    try {
+      checkNotCancelled();
+    } catch (err) {
+      onDispatchReset?.();
+      throw err;
+    }
+    return fetch(url, init);
   };
+  checkNotCancelled();
   const diskXsrf = auth?.graphqlXsrf || '';
   const cached = auth?.cookie ? xsrfCache.get(xsrfCacheKey(auth, effOrigin)) : null;
   let xsrf = cached && (!diskXsrf || cached.from === diskXsrf) ? cached.token : diskXsrf;
-  if (!xsrf) xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal, prevXsrf: diskXsrf });
+  if (!xsrf) xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal: prepSignal, prevXsrf: diskXsrf });
   let res = await send(xsrf);
   if (res.status === 400) {
     try { await res.body?.cancel(); } catch { /* ignore */ }
-    xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal, prevXsrf: diskXsrf });
+    onDispatchReset?.();
+    checkNotCancelled();
+    xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal: prepSignal, prevXsrf: diskXsrf });
     res = await send(xsrf);
   }
   if (res.status === 401 || res.status === 403) {
@@ -174,12 +200,22 @@ export async function submitTurn(
     turnId = randomUUID(),
     timeoutMs = 30_000,
     signal,
+    cancelSignal,
+    checkCancelled,
+    onCancelDetected,
+    onDispatch,
+    onDispatchReset,
+    onResumeToken,
+    onRouted,
+    resumeTokenWaitMs = 1500,
     origin = PROTO.origin,
     locale = auth?.locale || 'en-US',
     timezone,
   },
 ) {
   if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+  if (cancelSignal?.aborted) throw (cancelSignal.reason instanceof Error ? cancelSignal.reason : new Error('aborted'));
+  if (checkCancelled?.()) throw new Error('aborted');
   const effOrigin = String(origin).replace(/\/+$/, '');
   const { gqlSubscribeUrl } = buildRpcEndpoints(resolveRpcPrefix(auth), effOrigin);
   const { body } = buildSubscribeBody({ prompt, turnId, auth, modelSpec, identifiers, attachments });
@@ -199,6 +235,10 @@ export async function submitTurn(
     origin: effOrigin,
     timeoutMs,
     signal: combinedSignal,
+    preSendSignal: cancelSignal,
+    checkCancelled,
+    onDispatch,
+    onDispatchReset,
   });
   if (!res.ok) {
     const txt = (await res.text().catch(() => '')).slice(0, 240);
@@ -213,6 +253,8 @@ export async function submitTurn(
   const state = {
     phase: '',
     conversationId: identifiers.conversationId || '',
+    turnConversationId: '',
+    rootRequestId: '',
     requestId: '',
     responseId: '',
     resumeToken: '',
@@ -223,23 +265,58 @@ export async function submitTurn(
     done: false,
   };
   let authErr = null;
+  const provisionalResponseIds = new Set([identifiers.parentResponseId]);
+  let routedEmitted = false;
   const parser = createJsonObjectStreamParser();
 
   const applyObjects = objs => {
     for (const obj of objs) {
       const snap = extractFrameSnapshot(obj);
       if (snap.phase) state.phase = snap.phase;
-      if (snap.conversationId) state.conversationId = snap.conversationId;
-      if (snap.requestId) state.requestId = snap.requestId;
-      if (snap.responseId) state.responseId = snap.responseId;
-      if (snap.resumeToken) state.resumeToken = snap.resumeToken;
-      if (snap.text) state.text = snap.text;
-      if (snap.modelAttributionName) state.actualRaw.modelAttributionName = snap.modelAttributionName;
-      if (snap.resolvedModeCategory) state.actualRaw.resolvedModeCategory = snap.resolvedModeCategory;
-      if (snap.thinkingLevel) state.actualRaw.thinkingLevel = snap.thinkingLevel;
-      if (snap.blockingCard) {
-        state.blockingCard = snap.blockingCard;
-        state.done = true;
+      if (snap.conversationId) {
+        state.conversationId = snap.conversationId;
+        state.turnConversationId = snap.conversationId;
+      }
+      // Only a conversation ID from this subscription can establish the new root.
+      if (snap.requestId && state.turnConversationId) {
+        state.requestId = snap.requestId;
+        if (!state.rootRequestId) state.rootRequestId = snap.requestId;
+      }
+      // Routing can echo the previous response. Keep it out of both the answer and poll anchors.
+      if (!state.rootRequestId && snap.responseId) provisionalResponseIds.add(snap.responseId);
+      const current = state.rootRequestId && (!snap.responseId || !provisionalResponseIds.has(snap.responseId));
+      if (current && snap.responseId) state.responseId = snap.responseId;
+      if (snap.resumeToken && snap.resumeToken !== state.resumeToken) {
+        state.resumeToken = snap.resumeToken;
+        onResumeToken?.({
+          resumeToken: state.resumeToken,
+          conversationId: state.turnConversationId,
+          rootRequestId: state.rootRequestId,
+          requestId: state.requestId,
+          clientTurnId: turnId,
+        });
+      }
+      // Persist routing before handling errors, including partial errors on this same object.
+      if (!routedEmitted && state.rootRequestId && snap.phase !== 'FAILED') {
+        routedEmitted = true;
+        onRouted?.({
+          conversationId: state.conversationId,
+          rootRequestId: state.rootRequestId,
+          requestId: state.requestId,
+          responseId: state.responseId,
+          resumeToken: state.resumeToken,
+          clientTurnId: turnId,
+        });
+      }
+      if (current) {
+        if (snap.text) state.text = snap.text;
+        if (snap.modelAttributionName) state.actualRaw.modelAttributionName = snap.modelAttributionName;
+        if (snap.resolvedModeCategory) state.actualRaw.resolvedModeCategory = snap.resolvedModeCategory;
+        if (snap.thinkingLevel) state.actualRaw.thinkingLevel = snap.thinkingLevel;
+        if (snap.blockingCard) {
+          state.blockingCard = snap.blockingCard;
+          state.done = true;
+        }
       }
       if (snap.errors.length) {
         state.errors.push(...snap.errors);
@@ -264,7 +341,7 @@ export async function submitTurn(
     done: aborted ? false : state.done,
     phase: state.phase,
     conversationId: state.conversationId,
-    rootRequestId: state.requestId,
+    rootRequestId: state.rootRequestId,
     requestId: state.requestId,
     responseId: state.responseId,
     resumeToken: state.resumeToken,
@@ -276,32 +353,81 @@ export async function submitTurn(
   });
 
   const reader = res.body.getReader();
+  let routedTimer = null;
+  let streamReadErr = null;
+  const clearRoutedTimer = () => {
+    if (routedTimer) {
+      clearTimeout(routedTimer);
+      routedTimer = null;
+    }
+  };
+  cancelSignal?.addEventListener('abort', clearRoutedTimer, { once: true });
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (err) {
+        streamReadErr = err;
+        break;
+      }
+      const { value, done } = chunk;
       if (done) {
         applyObjects(parser.end());
         break;
       }
       applyObjects(parser.push(value));
       // Finish the current chunk before aborting so co-located errors/fast completions are never missed.
-      if (authErr || state.done || (state.conversationId && state.requestId)) {
+      if (authErr || state.done) {
         subAbort.abort('routed');
         break;
       }
-    }
-  } catch (err) {
-    if (!subAbort.signal.aborted) {
-      if (signal?.aborted) return buildResult(true);
-      throw err;
+      const cancelPending = Boolean(cancelSignal?.aborted || signal?.aborted);
+      const durableCancel = !cancelPending && Boolean(checkCancelled?.());
+      if (durableCancel) onCancelDetected?.();
+      const cancelNow = Boolean(cancelPending || durableCancel || cancelSignal?.aborted || signal?.aborted);
+      if (cancelNow) {
+        clearRoutedTimer();
+        if (state.resumeToken) {
+          subAbort.abort('routed');
+          break;
+        }
+      } else if (state.conversationId && state.rootRequestId) {
+        if (state.resumeToken || resumeTokenWaitMs <= 0) {
+          subAbort.abort('routed');
+          break;
+        }
+        if (!routedTimer) {
+          routedTimer = setTimeout(() => {
+            routedTimer = null;
+            if (cancelSignal?.aborted || checkCancelled?.()) {
+              onCancelDetected?.();
+              return;
+            }
+            subAbort.abort('routed');
+          }, resumeTokenWaitMs);
+          routedTimer.unref?.();
+        }
+      }
     }
   } finally {
+    clearRoutedTimer();
+    cancelSignal?.removeEventListener('abort', clearRoutedTimer);
     try { await reader.cancel(); } catch { /* ignore */ }
   }
 
+  if (streamReadErr && !subAbort.signal.aborted) {
+    if (signal?.aborted || cancelSignal?.aborted || checkCancelled?.()) return buildResult(true);
+    // Once valid routing coordinates are captured, post-routing stream resets hand off to pollTurn (hNvQHb).
+    if (!authErr && !(state.conversationId && state.rootRequestId)) {
+      throw streamReadErr;
+    }
+  }
+
+  if (state.phase === 'STOPPED') return buildResult(false);
   if (authErr) throw authErr;
-  if (signal?.aborted) return buildResult(true);
-  if (!state.done && (!state.conversationId || !state.requestId)) {
+  if (signal?.aborted || cancelSignal?.aborted || checkCancelled?.()) return buildResult(true);
+  if (!state.done && (!state.conversationId || !state.rootRequestId)) {
     throw new Error('executeSubscription ended before routing (missing conversationId or requestId).');
   }
 
@@ -324,7 +450,7 @@ export async function stopTurn(auth, resumeToken, { origin = PROTO.origin, timeo
   }
   const raw = await res.json().catch(() => null);
   const list = Array.isArray(raw) ? raw : [raw];
-  return { stopped: list.some(x => Boolean(x?.data?.stopGeneration?.stopped)), status: res.status };
+  return { stopped: list.some(x => x?.data?.stopGeneration?.stopped === true), status: res.status };
 }
 
 export async function pollTurn(
@@ -338,6 +464,7 @@ export async function pollTurn(
     modelSpec = {},
     timeoutMs = 600_000,
     graceMs = 30_000,
+    handoff,
     pollIntervalMs,
     signal,
     origin = PROTO.origin,
@@ -350,8 +477,8 @@ export async function pollTurn(
   const minBackoff = pollIntervalMs ?? 2000;
   const maxBackoff = pollIntervalMs ?? 15_000;
   let backoff = minBackoff;
-  let graceSince = null;
-  let graceKey = '';
+  let graceSince = handoff?.since ?? null;
+  let graceKey = handoff?.key || '';
   let rpcErrSince = null;
   let lastText = '';
   let lastTurn = null;
@@ -363,6 +490,7 @@ export async function pollTurn(
       return {
         done: false,
         timedOut: true,
+        ...(graceKey ? { handoff: { key: graceKey, since: graceSince } } : {}),
         aborted: false,
         conversationId,
         rootRequestId: anchorReqId,
@@ -477,7 +605,7 @@ export async function pollTurn(
         return Date.now() - graceSince >= graceMs;
       };
 
-      if (t.isStopped) return finish({ stopped: true });
+      if (t.isStopped && !t.hasOpenSubcards) return finish({ stopped: true });
       if (t.hasBlocked) {
         return finish({
           blockingCard: t.blockingCard || {
@@ -537,7 +665,10 @@ export async function executeTurn(auth, params, callbacks = {}) {
     timeoutMs = 600_000,
     graceMs = 30_000,
     pollIntervalMs,
+    resumeTokenWaitMs,
     signal,
+    cancelSignal,
+    checkCancelled,
     origin = PROTO.origin,
     locale = auth?.locale || 'en-US',
     timezone,
@@ -560,7 +691,15 @@ export async function executeTurn(auth, params, callbacks = {}) {
       identifiers,
       attachments,
       timeoutMs: Math.min(30_000, Math.max(1000, deadline - Date.now())),
+      ...(resumeTokenWaitMs !== undefined ? { resumeTokenWaitMs } : {}),
       signal,
+      cancelSignal,
+      checkCancelled,
+      onCancelDetected: callbacks.onCancelDetected,
+      onDispatch: callbacks.onDispatch,
+      onDispatchReset: callbacks.onDispatchReset,
+      onResumeToken: callbacks.onResumeToken,
+      onRouted: callbacks.onRouted,
       origin,
       locale,
       timezone,
@@ -574,10 +713,33 @@ export async function executeTurn(auth, params, callbacks = {}) {
         resumeToken: sub.resumeToken,
         clientTurnId: sub.clientTurnId,
       };
-      callbacks.onRouted?.(coords);
     }
     if (sub.aborted || sub.done) return sub;
+    if (signal?.aborted || cancelSignal?.aborted || checkCancelled?.()) {
+      return { ...sub, aborted: true, done: false };
+    }
   }
+
+  if (signal?.aborted || cancelSignal?.aborted || checkCancelled?.()) {
+    return {
+      done: false,
+      aborted: true,
+      timedOut: false,
+      conversationId: coords.conversationId,
+      rootRequestId: coords.rootRequestId,
+      requestId: coords.requestId,
+      responseId: coords.responseId,
+      resumeToken: coords.resumeToken,
+      clientTurnId: coords.clientTurnId,
+      text: '',
+      thoughtHeaders: [],
+      blockingCard: null,
+      actual: computeActualAttribution(modelSpec, {}),
+    };
+  }
+
+  const pollSignals = [signal, cancelSignal].filter(Boolean);
+  const pollSignal = pollSignals.length > 1 ? AbortSignal.any(pollSignals) : pollSignals[0];
 
   const polled = await pollTurn(
     auth,
@@ -587,7 +749,7 @@ export async function executeTurn(auth, params, callbacks = {}) {
       timeoutMs: Math.max(0, deadline - Date.now()),
       graceMs,
       pollIntervalMs,
-      signal,
+      signal: pollSignal,
       origin,
     },
     callbacks,

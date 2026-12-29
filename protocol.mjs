@@ -117,6 +117,20 @@ export function normalizeRpcPrefix(raw) {
   return s.startsWith('/') && idx >= 0 ? `${s.slice(0, idx)}/_/BardChatUi` : PROTO.rpcPrefix;
 }
 
+export function parseValidXsrfToken(raw, contentType = '') {
+  if (/text\/html|application\/xhtml\+xml/i.test(String(contentType || ''))) return '';
+  if (typeof raw !== 'string') return '';
+  // Strip at most one trailing line ending; reject any other leading/trailing whitespace or control chars.
+  const tok = raw.replace(/\r?\n$/, '');
+  if (!tok || tok.startsWith('<') || !/^[\x21-\x7e]{1,512}$/.test(tok)) return '';
+  try {
+    new Headers({ 'X-Framework-XSRF-Token': tok });
+    return tok;
+  } catch {
+    return '';
+  }
+}
+
 export function resolveRpcPrefix(auth) {
   const au = String(auth?.authuser || '0').trim() || '0';
   const fallback = /^\d+$/.test(au) && au !== '0' ? `/u/${au}${PROTO.rpcPrefix}` : PROTO.rpcPrefix;
@@ -649,7 +663,10 @@ export function parseHnvqhbResponse(
   for (const entry of entries) {
     if (entry[0] === 'er') {
       sawBatchFrame = true;
-      return { authExpired: true, turn: null, errorCode: String(entry[2] ?? 'er') };
+      const code = String(entry[2] ?? 'er');
+      return AUTH_ERROR_CODES.has(code)
+        ? { authExpired: true, turn: null, errorCode: code }
+        : { authExpired: false, turn: null, rpcError: true, errorCode: code };
     }
     if (entry[0] === 'wrb.fr' && entry[1] === 'hNvQHb') {
       sawBatchFrame = true;
@@ -679,14 +696,19 @@ export function parseHnvqhbResponse(
 
   // hNvQHb returns newest-first; reverse to chronological order.
   const turns = rawTurns.map(decodeHnvqhbTurn).filter(Boolean).reverse();
-  const root =
-    (anchorReqId && turns.find(t => t.requestId === anchorReqId)) ||
-    (targetRespId && turns.find(t => t.responseId === targetRespId)) ||
-    (clientTurnId && turns.find(t => t.clientTurnId === clientTurnId)) ||
-    null;
+  // A ROUTED frame can echo the previous response even when the new request is known.
+  let root = turns.find(t => {
+    if (anchorReqId) return t.requestId === anchorReqId;
+    if (clientTurnId) return t.clientTurnId === clientTurnId;
+    return t.responseId === targetRespId;
+  });
+  if (!root && anchorReqId && targetRespId) {
+    root = turns.find(t => t.responseId === targetRespId && t.isSystemContinuation && t.parentRequestId === anchorReqId);
+  }
   if (!root) return { authExpired: false, turn: null };
 
   // Walk immutable root -> system continuation chain; pick latest surviving sibling by timestamp.
+  const rootRequestId = anchorReqId || root.requestId;
   let cur = root;
   const subcardByCid = new Map();
   const anonSubcards = [];
@@ -726,10 +748,10 @@ export function parseHnvqhbResponse(
     authExpired: false,
     turn: {
       conversationId: cur.conversationId,
-      rootRequestId: root.requestId,
+      rootRequestId,
       requestId: cur.requestId,
       responseId: cur.responseId,
-      isRootTurn: cur.requestId === root.requestId,
+      isRootTurn: cur.requestId === rootRequestId,
       text: cur.text,
       completeFlag: cur.completeFlag,
       candStatus: cur.candStatus,
