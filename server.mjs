@@ -28,7 +28,7 @@ const tools = [
   tool('gemini_run', 'Start or resume an async Gemini Web turn (default waitMs=0). Pass cwd + files/gitDiff for local context; pass g_... or cloud c_... in sessionId to continue.', {
     prompt: { type: 'string', minLength: 1, description: 'Task prompt.' },
     cwd: { type: 'string', description: 'Absolute directory for files[] and gitDiff.' },
-    files: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 1024 }, description: 'File paths within cwd (code or media).' },
+    files: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 1024 }, description: 'Paths, dirs, globs, or !excludes within cwd (order preserved; put review targets first, background dirs after). Text >48KB packs into 1 bundle (max 2.5MB); unchanged files auto-skip when resuming sessionId.' },
     gitDiff: {
       description: '"working", "staged", a git ref, or { mode: "working"|"staged"|"ref", ref }.',
       oneOf: [
@@ -38,7 +38,7 @@ const tools = [
     },
     model: { type: 'string', minLength: 1, maxLength: 80, default: c.defaultModel, description: 'carbon|neon|helium|auto, display name, or 16-hex modeId.' },
     reasoningEffort: choice(['low', 'medium', 'high', 'auto'], c.defaultReasoningEffort),
-    sessionId: { ...runSessionSchema, description: 'Local g_... or cloud c_... to continue.' },
+    sessionId: { ...runSessionSchema, description: 'Reuse g_... (or cloud c_...) for follow-ups/re-reviews so prior context stays in memory — pass only gitDiff or re-pass files[] (only modified files re-send).' },
     label: { type: 'string', maxLength: 80 },
     waitMs: integer(0, c.maxWaitMs, 0),
     timeoutMs: { ...integer(1, c.maxTimeoutMs), description: `Limit in ms (defaults: helium 120s, neon 600s, carbon 1200s; max ${c.maxTimeoutMs}).` },
@@ -207,7 +207,7 @@ function applyTurnFields(state, src, authuser) {
   if (src.blockingCard) state.blockingCard = src.blockingCard;
 }
 
-function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeoutMs, unlock, releaseSlot, takeover = false }) {
+function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null, modelSpec, timeoutMs, unlock, releaseSlot, takeover = false }) {
   const controller = new AbortController();
   let latestText = '';
   const abortPollTimer = setInterval(() => {
@@ -250,6 +250,7 @@ function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeou
               requestId,
               ...(resumeToken ? { resumeToken } : {}),
               ...(clientTurnId ? { clientTurnId } : {}),
+              ...(sentHashes && Object.keys(sentHashes).length ? { syncedFiles: { ...(state.syncedFiles || {}), ...sentHashes } } : {}),
               webUrl: buildWebUrl(conversationId, curAuth.authuser),
               resumable: true,
               phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
@@ -265,6 +266,9 @@ function launchWorker({ state, auth, prompt, attachments = [], modelSpec, timeou
           });
           if (res.text) latestText = res.text;
           applyTurnFields(state, res, curAuth.authuser);
+          if (sentHashes && Object.keys(sentHashes).length && (res.done || state.conversationId)) {
+            state.syncedFiles = { ...(state.syncedFiles || {}), ...sentHashes };
+          }
           if (controller.signal.aborted || res.aborted) result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText };
           else if (res.stopped || res.phase === 'STOPPED') result = { status: 'cancelled', error: 'Stopped on Gemini cloud.', fullText: latestText };
           else if (res.blockingCard) result = { status: 'needs_input', error: '', fullText: latestText };
@@ -393,10 +397,20 @@ async function run(a, signal) {
     unlock ??= store.acquireSessionLock(sessionId);
     if (!unlock) throw new Error('Fresh session ID collision. Please retry.');
 
+    const prevSynced = prev?.conversationId && prev?.syncedFiles ? prev.syncedFiles : null;
     let ctx, retriedCtxAuth = false;
     for (;;) {
       try {
-        ctx = await prepareTurnContext({ cwd, files: a.files, gitDiff: a.gitDiff, maxInlineBytes: c.maxInlineBytes, uploadFn: item => scottyUpload(auth, item), signal });
+        ctx = await prepareTurnContext({
+          cwd,
+          files: a.files,
+          gitDiff: a.gitDiff,
+          syncedFiles: prevSynced,
+          maxInlineBytes: c.maxInlineBytes,
+          maxBundleBytes: c.maxBundleBytes,
+          uploadFn: item => scottyUpload(auth, item),
+          signal,
+        });
         break;
       } catch (err) {
         if (err instanceof AuthExpiredError && !retriedCtxAuth) {
@@ -424,13 +438,13 @@ async function run(a, signal) {
       status: 'running', phase: 'starting', ownerPid: process.pid, takeover: false,
       thoughtHeaders: [], outputChars: 0, totalChars: 0, preview: '',
       outputPath: store.outputFile(runId), actual: null, blockingCard: null, error: '', errorCode: '',
-      contextStats: ctx.stats, resumable: Boolean(convId), turnCount: (prev?.turnCount || 0) + 1,
+      contextStats: ctx.stats, syncedFiles: prevSynced ? { ...prevSynced } : {}, resumable: Boolean(convId), turnCount: (prev?.turnCount || 0) + 1,
       startedAt: now, updatedAt: now, finishedAt: null, durationMs: 0,
     };
     if (prev) store.remember(prev);
     store.clearAbortRequest(sessionId, runId);
     store.save(state);
-    launchWorker({ state, auth, prompt: ctx.inlineText ? `${ctx.inlineText}\n\n${a.prompt}` : a.prompt, attachments: ctx.attachments, modelSpec, timeoutMs, unlock, releaseSlot });
+    launchWorker({ state, auth, prompt: ctx.inlineText ? `${ctx.inlineText}\n\n${a.prompt}` : a.prompt, attachments: ctx.attachments, sentHashes: ctx.sentHashes, modelSpec, timeoutMs, unlock, releaseSlot });
     transferred = true;
 
     if (a.waitMs) {

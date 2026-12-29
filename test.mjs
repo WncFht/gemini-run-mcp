@@ -1264,7 +1264,7 @@ test('transport: scottyUpload two-step upload, 6h cache hit, HTML blobId rejecti
 // 4. context.mjs
 // =============================================================================
 
-test('context: magic sniffing, exclusions, NUL reject, symlink escape, dir reject, gitDiff flag guard, encoded byte routing', async () => {
+test('context: magic sniffing, exclusions, NUL reject, symlink/glob escape, gitDiff flag guard, encoded byte routing', async () => {
   // Valid binary signatures.
   assert.equal(sniffBinaryMime(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'image/png');
   assert.equal(sniffBinaryMime(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg');
@@ -1293,11 +1293,11 @@ test('context: magic sniffing, exclusions, NUL reject, symlink escape, dir rejec
   await assert.rejects(() => prepareTurnContext({ cwd: cdir, files: ['nul.bin'] }), /NUL bytes/);
   await assert.rejects(() => prepareTurnContext({ cwd: cdir, files: ['utf16.txt'] }), /NUL bytes/);
   await assert.rejects(() => prepareTurnContext({ cwd: cdir, files: ['escape.txt'] }), /escapes cwd/);
-  await assert.rejects(() => prepareTurnContext({ cwd: cdir, files: ['subdir'] }), /not a regular file/);
+  await assert.rejects(() => prepareTurnContext({ cwd: cdir, files: ['../*.txt'] }), /escapes cwd/);
   await assert.rejects(() => prepareTurnContext({ cwd: cdir, gitDiff: '-p' }), /Invalid gitDiff/);
   await assert.rejects(() => prepareTurnContext({ cwd: cdir, gitDiff: { mode: 'ref', ref: '--output=/tmp/x' } }), /Invalid gitDiff/);
 
-  // Raw bytes (60) < maxInlineBytes (120) < URL-encoded bytes (>180) => routes text to Scotty upload.
+  // Raw bytes (60) < maxInlineBytes (120) < URL-encoded bytes (>180) => packs text into 1 context-bundle.txt + 1 PNG.
   const uploaded = [];
   const ctxUp = await prepareTurnContext({
     cwd: cdir,
@@ -1306,21 +1306,95 @@ test('context: magic sniffing, exclusions, NUL reject, symlink escape, dir rejec
     uploadFn: async item => { uploaded.push(item.filename); return 'blob-' + item.filename; },
   });
   assert.equal(ctxUp.inlineText, '');
+  assert.equal(ctxUp.stats.mode, 'bundle');
+  assert.equal(ctxUp.stats.sentFiles, 1);
   assert.equal(ctxUp.stats.inlinedFiles, 0);
   assert.equal(ctxUp.stats.uploadedFiles, 2);
-  assert.deepEqual(uploaded.sort(), ['cjk.txt', 'img.png']);
+  assert.deepEqual(uploaded.sort(), ['context-bundle.txt', 'img.png']);
 
-  // Above encoded threshold => text inlined, PNG uploaded.
+  // Above encoded threshold => text inlined with line numbers, PNG uploaded.
   const ctxIn = await prepareTurnContext({
     cwd: cdir,
     files: ['cjk.txt', 'img.png'],
-    maxInlineBytes: 1000,
+    maxInlineBytes: 2000,
     uploadFn: async item => 'blob-' + item.filename,
   });
-  assert.ok(ctxIn.inlineText.includes('<file path="cjk.txt">'));
+  assert.equal(ctxIn.stats.mode, 'inline');
+  assert.ok(ctxIn.inlineText.includes('=== FILE: cjk.txt (1 lines) ==='));
+  assert.ok(ctxIn.inlineText.includes('1| 中'));
   assert.equal(ctxIn.stats.inlinedFiles, 1);
   assert.equal(ctxIn.stats.uploadedFiles, 1);
   assert.equal(ctxIn.attachments[0].blob.fileType, 'FILE_TYPE_IMAGE');
+});
+
+test('context: dirs, globs, !exclude, order preservation, .gitignore, single bundle, maxBundleBytes top-5, syncedFiles dedup, repo map', async () => {
+  const repo = mkdtempSync(join(tmp, 'ctx-repo-'));
+  const git = args => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git(['init', '-q']);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test']);
+
+  mkdirSync(join(repo, 'src/core'), { recursive: true });
+  mkdirSync(join(repo, 'src/extra'), { recursive: true });
+  mkdirSync(join(repo, 'tests'), { recursive: true });
+  mkdirSync(join(repo, 'ignored_dir'), { recursive: true });
+
+  writeFileSync(join(repo, '.gitignore'), 'ignored_dir/\n');
+  writeFileSync(join(repo, 'src/core/target.py'), 'def main():\n    return 1\n');
+  writeFileSync(join(repo, 'src/core/helper.py'), 'def helper():\n    return 2\n');
+  writeFileSync(join(repo, 'src/core/sibling_unsent.py'), 'def sib():\n    return 3\n');
+  writeFileSync(join(repo, 'src/extra/mod.py'), 'X = 10\n');
+  writeFileSync(join(repo, 'src/extra/uv.lock'), 'lockdata');
+  writeFileSync(join(repo, 'src/extra/img.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+  writeFileSync(join(repo, 'tests/test_main.py'), 'assert True\n');
+  writeFileSync(join(repo, 'ignored_dir/secret.py'), 'SECRET = 1\n');
+  git(['add', '.']);
+  git(['commit', '-q', '-m', 'init']);
+
+  // Order preservation: target.py explicitly first, then src/extra dir + helper glob, !exclude tests & sibling.
+  const bundles = [];
+  const turn1 = await prepareTurnContext({
+    cwd: repo,
+    files: ['src/core/target.py', 'src/extra/', 'src/**/*.py', '!**/sibling_unsent.py', '!tests/**'],
+    maxInlineBytes: 10, // force single-bundle upload
+    uploadFn: async item => { bundles.push(item); return 'blob-1'; },
+  });
+  assert.equal(bundles.length, 1);
+  assert.equal(bundles[0].filename, 'context-bundle.txt');
+  const txt1 = bundles[0].data.toString('utf8');
+  assert.equal(turn1.stats.mode, 'bundle');
+  assert.equal(turn1.stats.sentFiles, 3);
+  assert.equal(turn1.stats.unchangedFiles, 0);
+  // target.py MUST appear before src/extra/mod.py and src/core/helper.py; ignored/lock/png/tests excluded.
+  assert.ok(txt1.indexOf('=== FILE: src/core/target.py') < txt1.indexOf('=== FILE: src/extra/mod.py'));
+  assert.ok(txt1.indexOf('=== FILE: src/extra/mod.py') < txt1.indexOf('=== FILE: src/core/helper.py'));
+  assert.ok(!txt1.includes('secret.py') && !txt1.includes('uv.lock') && !txt1.includes('test_main.py'));
+  // Compact repo map includes unsent sibling file on base turn.
+  assert.ok(txt1.includes('=== REPO MAP ==='));
+  assert.ok(txt1.includes('src/core/sibling_unsent.py'));
+  assert.ok(txt1.includes('1| def main():\n2|     return 1'));
+
+  // Turn 2: edit ONLY src/core/target.py, re-pass the exact same files[] + prev syncedFiles.
+  writeFileSync(join(repo, 'src/core/target.py'), 'def main():\n    return 42\n');
+  const turn2 = await prepareTurnContext({
+    cwd: repo,
+    files: ['src/core/target.py', 'src/extra/', 'src/**/*.py', '!**/sibling_unsent.py', '!tests/**'],
+    syncedFiles: turn1.sentHashes,
+    maxInlineBytes: 49152,
+  });
+  assert.equal(turn2.stats.mode, 'inline');
+  assert.equal(turn2.stats.sentFiles, 1);
+  assert.equal(turn2.stats.unchangedFiles, 2);
+  assert.ok(turn2.inlineText.includes('2|     return 42'));
+  assert.ok(turn2.inlineText.includes('Unchanged since earlier turn in this session (2 files skipped)'));
+  assert.ok(!turn2.inlineText.includes('=== FILE: src/extra/mod.py'));
+  assert.ok(!turn2.inlineText.includes('=== REPO MAP ==='));
+
+  // maxBundleBytes guard fails fast with largest dirs & files breakdown.
+  await assert.rejects(
+    () => prepareTurnContext({ cwd: repo, files: ['src/core/target.py', 'src/extra/'], maxBundleBytes: 120 }),
+    /exceeds maxBundleBytes[\s\S]*Largest directories:[\s\S]*Largest files:[\s\S]*!pattern/,
+  );
 });
 
 // =============================================================================

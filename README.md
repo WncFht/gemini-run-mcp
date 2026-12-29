@@ -7,7 +7,7 @@
 ## 核心特点
 
 - **非阻塞并发与 0 Token 唤醒**：`gemini_run` 默认立即返回 `(sessionId, runId)`；长思考任务在后台挂一条 `gemini-run-wait`，完成瞬间自动唤醒，不再浪费宿主模型的轮询配额。
-- **零抄写投喂本地文件与多模态**：直接传本地路径 `files`（代码、截图、PDF、音视频）和 `gitDiff`，由 MCP 服务端直读磁盘投喂，主模型无需把文件内容抄进上下文。
+- **零抄写单包投喂与会话增量去重**：`files` 直接支持单文件、目录、glob 与 `!exclude`（自动尊重 `.gitignore`、保留传入顺序），超过 48 KB 自动合并为 **1 个带行号与精简目录地图的 `context-bundle.txt`** 上传（2.5 MB 护栏防静默截断，超限报 Top 5 占用目录）；同一 `sessionId` 续问自动按 `sha256` 跳过未改文件，只传增量。
 - **极简纯 HTTP 架构（Submit-then-Poll）**：零 `curl`、零第三方依赖，全程仅用 Node.js 原生 `fetch()`。提交任务 3 秒拿到路由坐标即断流，后续由云端权威快照（`hNvQHb`）单源轮询收割，彻底规避长连接 O(N²) 流量积压与断尾问题（26k 字长报告流量从 30 MB 降至 ~1 MB）。
 - **子智能体自收敛与云端真取消**：内置 `GOAL_STATUS` 与不可变根锚点追踪，自动等待并行子智能体与系统续写链完全收敛；`gemini_cancel` 调用官方 `stopGeneration` 接口直接停掉云端任务，即便跨窗口或 MCP 重启后依然生效。
 - **网页端双向接力 & 直读浏览器无感续期**：每次调用返回 `webUrl`（也可把网页 `c_...` 会话传给 `sessionId` 继续推进）；通过 Node.js 内置 `node:sqlite` + 系统钥匙串直读本机 Chrome 等浏览器已登录的 `.google.com` 白名单会话（无需另开窗口重复登录，彻底避开 Google 风控拦截），过期 25ms 无感自动续期。
@@ -35,7 +35,7 @@
 - **提交（~3 秒 / ~3 KB）**：`executeSubscription` 拿到首帧路由坐标（`conversationId`、`rootRequestId`、`resumeToken`）后立即断流，不维持脆弱长连接；若首帧即含完整结果或阻断卡则 0 轮询直接返回。
 - **收割（单源真值）**：通过 `batchexecute(hNvQHb)` 按不可变根锚点退避轮询（`2s → 4s → 8s → 15s`，正文增长时自动切回 `2s` 降低尾延迟），自动追踪多子智能体卡片状态与系统自动续写链直至终态，落盘到 `outputs/<runId>.md`。
 - **真取消**：`gemini_cancel` 持持久化 `resumeToken` 调用官方 `executeQuery(stopGeneration)` 接口，真正中止云端生成并释放并发槽（跨窗口与 `owner-dead` 同样有效）。
-- **上下文投喂**：小体积文本与 `gitDiff` 自动内联（0 额外上传耗时）；大文本以及图片/PDF/音视频自动走 Google Scotty 上传并做 6 小时进程内去重缓存。
+- **上下文投喂**：`files` 支持文件、目录、glob 与 `!exclude`，文本与 `gitDiff` 统一打包为带行号的结构化格式（`<= 48 KB` 零上传内联，`> 48 KB` 合并为单个 `context-bundle.txt` 走 Scotty 上传并做 6 小时缓存，2.5 MB 上限保护）；图片/PDF/音视频按原生媒体附件上传；复用 `sessionId` 时自动按文件 `sha256` 去重。
 - **代理与重启恢复**：支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（仅 `http://` 与 `https://`，不支持 `socks*://`）；MCP 进程退出或重启后，调用 `gemini_wait` 即可用同一套 `hNvQHb` 轮询无缝接管未完成任务。
 
 ## 快速开始

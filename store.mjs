@@ -17,6 +17,7 @@ const defaults = {
   timeoutMs: 600000,
   maxTimeoutMs: 1800000,
   maxInlineBytes: 49152,
+  maxBundleBytes: 2621440,
   maxInlineOutputChars: 12000,
   maxBatchInlineChars: 24000,
   autoRefresh: true,
