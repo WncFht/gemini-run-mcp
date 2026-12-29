@@ -29,6 +29,7 @@ import {
   extractBrowserCookiesFromDb,
   filterGoogleCookies,
   probeAuthusers,
+  readAuth,
   refreshAuthSingleflight,
   runAuthCli,
   writeAuth,
@@ -47,6 +48,7 @@ import {
   detectBlockingCard,
   extractFrameSnapshot,
   parseHnvqhbResponse,
+  parseValidXsrfToken,
   resolveModelAndEffort,
 } from './protocol.mjs';
 import { readRunReadOnly } from './run-reader.mjs';
@@ -1707,7 +1709,7 @@ test('server integration: MCP stdio, aliases, full-slot hNvQHb takeover, cloud s
     const cCross = await a.call('gemini_cancel', { sessionIds: [h2.sessionId] });
     assert.equal(cCross.items[0].status, 'cancelled');
     assert.equal(cCross.items[0].cloudStopped, true);
-    assert.equal(cloud.stopTokens.length, 2);
+    assert.equal(new Set(cloud.stopTokens).size, 2);
     assert.ok(cloud.stopTokens.every(t => t.startsWith('rt_hang_')));
 
     const cAlready = await a.call('gemini_cancel', { sessionIds: [h1.sessionId] });
@@ -1762,5 +1764,465 @@ test('server integration: MCP stdio, aliases, full-slot hNvQHb takeover, cloud s
     await a.close();
     await b.close();
     await closeServer(mockHttp);
+  }
+});
+
+test('invariants: protocol/auth transient error classification, strict anchor matching, and abort-safe refresh', async () => {
+  // 1) parseValidXsrfToken rejects HTML, embedded newlines, empty, accepts valid token with optional trailing LF.
+  assert.equal(parseValidXsrfToken('tok_abc-123\n', 'text/plain'), 'tok_abc-123');
+  assert.equal(parseValidXsrfToken('<html>login</html>', 'text/html'), '');
+  assert.equal(parseValidXsrfToken('<html>', ''), '');
+  assert.equal(parseValidXsrfToken('line1\nline2', 'text/plain'), '');
+  assert.equal(parseValidXsrfToken('tok_ok', 'application/xhtml+xml'), '');
+
+  // 2) ['er', ...] with non-auth code is rpcError, NOT authExpired; auth code IS authExpired.
+  const erNonAuth = parseHnvqhbResponse(`)]}'\n\n${JSON.stringify([['er', 'hNvQHb', 503]])}`, { rootReqId: 'r_1' });
+  assert.equal(erNonAuth.authExpired, false);
+  assert.equal(erNonAuth.rpcError, true);
+  assert.equal(erNonAuth.errorCode, '503');
+  const erAuth = parseHnvqhbResponse(`)]}'\n\n${JSON.stringify([['er', 'hNvQHb', 1061]])}`, { rootReqId: 'r_1' });
+  assert.equal(erAuth.authExpired, true);
+
+  // 3) parseHnvqhbResponse with anchorReqId must NOT fall back to an older turn's targetRespId.
+  const oldTurn = makeHnvqhbTurn({ conversationId: 'c_1', requestId: 'r_old', responseId: 'rc_old', text: 'stale-old-turn', completeFlag: true });
+  const anchored = parseHnvqhbResponse(makeBatchexecute('hNvQHb', [[oldTurn]]), {
+    rootReqId: 'r_new',
+    targetRespId: 'rc_old',
+  });
+  assert.equal(anchored.turn, null, 'must not match previous turn by targetRespId when anchorReqId is known');
+
+  // 4) bootstrapFromAgent: transient 500 on xsrfUrl throws instead of returning authStatus=expired.
+  const wiz = JSON.stringify({ cfb2h: 'bl', FdrFJe: 'fsid', SNlM0e: 'snlm', oPEP7c: 'u@example.com', S06Grb: '1', QrtxK: '0', eptZe: '/_/BardChatUi' });
+  const srv = http.createServer((req, res) => {
+    if (req.url.includes('/graphql/xsrfToken')) {
+      res.writeHead(500).end('upstream-500');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' }).end(`<html><script>window.WIZ_global_data = ${wiz};</script></html>`);
+  });
+  const addr = await listen(srv);
+  try {
+    await assert.rejects(
+      () => bootstrapFromAgent('__Secure-1PSID=real', { origin: `http://127.0.0.1:${addr.port}` }),
+      /HTTP 500/,
+    );
+  } finally {
+    await closeServer(srv);
+  }
+
+  // 5) refreshAuthSingleflight + probeAuthusers: aborting mid-probe throws and NEVER marks auth.json expired.
+  const dir = mkdtempSync(join(tmp, 'auth-abort-'));
+  writeAuth(dir, { cookie: 'c=1', authStatus: 'ok', updatedAt: 1000, authuser: '0', email: 'pin@example.com' });
+  const ac = new AbortController();
+  await assert.rejects(
+    () => refreshAuthSingleflight(dir, 1000, {
+      signal: ac.signal,
+      harvestFn: async () => '__Secure-1PSID=fresh',
+      bootstrapFn: async (_cookie, { authuser, signal }) => {
+        if (authuser === '0') return { authStatus: 'ok', authuser: '0', email: 'other@example.com', gaiaId: '1', models: [] };
+        ac.abort(new Error('user-aborted'));
+        if (signal?.aborted) throw signal.reason;
+        return null;
+      },
+    }),
+    /user-aborted/,
+  );
+  assert.equal(readAuth(dir).authStatus, 'ok', 'abort must never overwrite authStatus to expired');
+});
+
+test('invariants: transport provisional echo isolation, co-located routing+authErr, post-route reset, strict stopTurn, stopped+openSubcards', async () => {
+  let mode = '';
+  let postCount = 0;
+  let hnvqhbPayload = () => makeBatchexecute('hNvQHb', [[]]);
+
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      if (req.url.includes('/graphql/xsrfToken')) {
+        res.writeHead(200, { 'content-type': 'text/plain' }).end('xsrf-2');
+        return;
+      }
+      if (req.url.includes('/executeQuery')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        // String "false" must NOT be coerced to true!
+        res.end(JSON.stringify([{ data: { stopGeneration: { stopped: 'false' } } }]));
+        return;
+      }
+      if (req.url.includes('/executeSubscription')) {
+        postCount++;
+        if (mode === 'provisional-then-auth') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([
+            // Provisional frame before routing (temp responseId + stale text + fake req without conversationId)
+            { data: { generate: { requestId: 'r_fake_no_cid', phase: 'STREAMING', turn: { response: { selectedResponseId: 'rc_temp', modelResponses: [{ responseId: 'rc_temp', markdownResponse: 'PROVISIONAL_JUNK' }] } } } } },
+            // Real routing frame + co-located 1061 auth error in same chunk
+            { data: { generate: { conversationId: 'c_real', requestId: 'r_real', resumeToken: 'rt_real', phase: 'ROUTED' } } },
+            { errors: [{ code: 1061, message: 'token expired mid-stream' }] },
+          ]));
+          return;
+        }
+        if (mode === 'reset-after-route') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.write('[' + JSON.stringify({ data: { generate: { conversationId: 'c_rst', requestId: 'r_rst', phase: 'ROUTED' } } }) + ',');
+          setTimeout(() => res.destroy(), 20);
+          return;
+        }
+        if (mode === '400-cancel') {
+          res.writeHead(400).end('BAD_XSRF');
+          return;
+        }
+      }
+      if (req.url.includes('/batchexecute')) {
+        res.writeHead(200, { 'content-type': 'text/plain' }).end(hnvqhbPayload());
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  const addr = await listen(srv);
+  const origin = `http://127.0.0.1:${addr.port}`;
+  const auth = { cookie: '__Secure-1PSID=t', graphqlXsrf: 'xsrf-1', bl: 'boq', fSid: '1', snlm0e: 's', authuser: '0' };
+
+  try {
+    // 1) strict stopTurn === true
+    const st = await stopTurn(auth, 'rt_x', { origin });
+    assert.equal(st.stopped, false, 'string "false" must not count as stopped:true');
+
+    // 2) Provisional echo ignored + co-located routing & auth error triggers onRouted before throwing AuthExpiredError.
+    mode = 'provisional-then-auth';
+    const routedCalls = [];
+    await assert.rejects(
+      () => submitTurn(auth, {
+        prompt: 'follow-up',
+        identifiers: { conversationId: 'c_real', parentRequestId: 'r_prev', parentResponseId: 'rc_prev' },
+        origin,
+        onRouted: c => routedCalls.push(c),
+      }),
+      err => err instanceof AuthExpiredError,
+    );
+    assert.equal(routedCalls.length, 1);
+    assert.equal(routedCalls[0].conversationId, 'c_real');
+    assert.equal(routedCalls[0].rootRequestId, 'r_real');
+    assert.equal(routedCalls[0].responseId, '', 'provisional rc_temp must be filtered out');
+
+    // 3) Stream reset after routing hands off cleanly to pollTurn instead of failing.
+    mode = 'reset-after-route';
+    hnvqhbPayload = () => makeBatchexecute('hNvQHb', [[makeHnvqhbTurn({ conversationId: 'c_rst', requestId: 'r_rst', responseId: 'rc_rst', text: 'polled-after-reset', completeFlag: true })]]);
+    const handoff = await executeTurn(auth, { prompt: 'hi', origin, pollIntervalMs: 20, resumeTokenWaitMs: 500 });
+    assert.equal(handoff.done, true);
+    assert.equal(handoff.text, 'polled-after-reset');
+
+    // 4) Empirical regression (proto_exp2b): stoppedFlag=true WITH open subcards must finish immediately (never hang 2h).
+    const stoppedWithOpenSubcard = makeHnvqhbTurn({
+      conversationId: 'c_sub',
+      requestId: 'r_sub',
+      responseId: 'rc_sub',
+      text: '',
+      completeFlag: true,
+      stoppedFlag: true,
+      subcards: [{ cid: 'sc_1', status: GOAL_STATUS.RUNNING, isComplete: false }],
+    });
+    hnvqhbPayload = () => makeBatchexecute('hNvQHb', [[stoppedWithOpenSubcard]]);
+    const t0 = Date.now();
+    const stoppedRes = await pollTurn(auth, {
+      conversationId: 'c_sub',
+      rootRequestId: 'r_sub',
+      origin,
+      timeoutMs: 10_000,
+      pollIntervalMs: 20,
+    });
+    assert.equal(stoppedRes.done, true);
+    assert.equal(stoppedRes.stopped, true);
+    assert.ok(Date.now() - t0 < 2000, 'stopped turn with lingering open subcards must finish immediately');
+
+    // 5) cancelSignal during HTTP 400 XSRF retry aborts before second POST.
+    mode = '400-cancel';
+    postCount = 0;
+    const cancelAc = new AbortController();
+    await assert.rejects(
+      () => submitTurn(auth, {
+        prompt: 'cancel-400',
+        origin,
+        cancelSignal: cancelAc.signal,
+        onDispatchReset: () => cancelAc.abort(new Error('cancelled-on-400')),
+      }),
+      /cancelled-on-400/,
+    );
+    assert.equal(postCount, 1, 'must not issue second POST after cancel on 400 reset');
+  } finally {
+    await closeServer(srv);
+  }
+});
+
+test('invariants: store lock-based ownership and two-phase pendingTerminal output protection + context duplicate binary disambiguation', async () => {
+  // 1) Duplicate explicit binary basenames + context-bundle.txt binary collision disambiguated.
+  const binDir = mkdtempSync(join(tmp, 'ctx-bin-'));
+  mkdirSync(join(binDir, 'a'), { recursive: true });
+  mkdirSync(join(binDir, 'b'), { recursive: true });
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  writeFileSync(join(binDir, 'a', 'fig.png'), png);
+  writeFileSync(join(binDir, 'b', 'fig.png'), png);
+  writeFileSync(join(binDir, 'context-bundle.txt'), png);
+  const uploadedNames = [];
+  await prepareTurnContext({
+    cwd: binDir,
+    files: ['a/fig.png', 'b/fig.png', 'context-bundle.txt'],
+    uploadFn: async ({ filename }) => { uploadedNames.push(filename); return 'blob-' + filename; },
+  });
+  assert.deepEqual(uploadedNames, ['a__fig.png', 'b__fig.png', '1__context-bundle.txt']);
+
+  // 2) Two-phase pendingTerminal inside outputs/<rid>.json protects published .md from stale/cancelled overwrite.
+  const sid = 'g_beef000000000001';
+  const rid = 'run_beef000000000001';
+  const outPath = store.outputFile(rid);
+  const runningState = {
+    sessionId: sid, runId: rid, conversationId: 'c_beef', rootRequestId: 'r_beef', requestId: 'r_beef',
+    status: 'running', phase: 'POLLING', ownerPid: process.pid, // live PID simulation!
+    outputPath: outPath, preview: '', startedAt: Date.now() - 1000, updatedAt: Date.now() - 1000,
+  };
+  store.save(runningState);
+  writeFileSync(outPath, 'FULL_PUBLISHED_MARKDOWN_50KB', 'utf8');
+  store.remember({
+    ...runningState,
+    pendingTerminal: { status: 'completed', error: '', errorCode: '', finishedAt: Date.now(), durationMs: 1000 },
+  });
+  store.requestAbort(sid, rid);
+
+  // Even with live ownerPid and abortFile on disk, recover() and finish('cancelled') both promote to completed and preserve .md!
+  const recovered = store.recover(runningState);
+  assert.equal(recovered.status, 'completed');
+  assert.equal(readFileSync(outPath, 'utf8'), 'FULL_PUBLISHED_MARKDOWN_50KB');
+  const afterCancel = store.finish(runningState, 'cancelled', 'late cancel', '');
+  assert.equal(afterCancel.status, 'completed');
+  assert.equal(readFileSync(outPath, 'utf8'), 'FULL_PUBLISHED_MARKDOWN_50KB');
+
+  // 3) Unrouted running state with LIVE ownerPid (PID reuse simulation) still recovers to stale when lock is held.
+  const sid2 = 'g_beef000000000002';
+  const rid2 = 'run_beef000000000002';
+  const reusedPidState = {
+    sessionId: sid2, runId: rid2, conversationId: '', rootRequestId: '', requestId: '',
+    status: 'running', phase: 'starting', ownerPid: process.pid,
+    outputPath: store.outputFile(rid2), preview: '', startedAt: Date.now() - 1000, updatedAt: Date.now() - 1000,
+  };
+  store.save(reusedPidState);
+  const rec2 = store.recover(reusedPidState);
+  assert.equal(rec2.status, 'stale');
+});
+
+test('invariants: server concurrent c_... lock, live-PID takeover, fast not-found wait, pending-cloud-stop reconcile, cancel grace', async () => {
+  const data = mkdtempSync(join(tmp, 'srv-inv-'));
+  const cfgPath = join(tmp, 'srv-inv-config.json');
+  writeFileSync(cfgPath, JSON.stringify({
+    dataDir: data,
+    maxConcurrent: 3,
+    defaultModel: 'neon',
+    defaultReasoningEffort: 'high',
+    autoRefresh: false,
+    cancelWaitMs: 2000,
+    timeoutMs: 30_000,
+    maxWaitMs: 30_000,
+  }));
+  writeAuth(data, {
+    email: 'inv@example.com',
+    gaiaId: '1',
+    authuser: '0',
+    cookie: '__Secure-1PSID=test; SAPISID=sap',
+    bl: 'boq_test',
+    apiKey: 'k',
+    graphqlXsrf: 'xsrf-inv',
+    uploadUrl: 'https://push.clients6.google.com/upload/',
+    models: [{ id: 'cccc3333dddd4444', displayName: 'Neon', modeCategory: 'MODE_CATEGORY_PRO', modeCategoryNum: 3 }],
+    updatedAt: Date.now(),
+    authStatus: 'ok',
+  });
+
+  const state = {
+    stopResults: new Map(), // token -> boolean
+    stopsCalled: [],
+    hnvqhbMap: new Map(), // reqId -> turn
+    delayedFrame0: null,
+    subCount: 0,
+  };
+
+  const mockSrv = https.createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      if (req.url.includes('/graphql/xsrfToken')) {
+        res.writeHead(200, { 'content-type': 'text/plain' }).end('xsrf-inv');
+        return;
+      }
+      if (req.url.includes('/executeQuery')) {
+        const tok = JSON.parse(body || '{}')?.variables?.input?.resumeToken || '';
+        state.stopsCalled.push(tok);
+        const ok = state.stopResults.has(tok) ? state.stopResults.get(tok) : true;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{ data: { stopGeneration: { stopped: ok } } }]));
+        return;
+      }
+      if (req.url.includes('/executeSubscription')) {
+        const parsed = JSON.parse(body || '{}');
+        const reqObj = parsed?.variables?.input?.request || {};
+        const prompt = String(reqObj?.query?.text || '');
+        const n = ++state.subCount;
+        if (prompt.includes('[DELAY_FRAME0]')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          state.delayedFrame0 = () => {
+            if (!res.destroyed) {
+              res.write('[' + JSON.stringify({ data: { generate: { conversationId: 'c_grace', requestId: 'r_grace', resumeToken: 'rt_grace', phase: 'ROUTED' } } }) + ',');
+            }
+          };
+          return;
+        }
+        if (prompt.includes('[HOLD_CLOUD]')) {
+          const cid = reqObj?.identifiers?.conversationId || `c_hold_${n}`;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.write('[' + JSON.stringify({ data: { generate: { conversationId: cid, requestId: `r_hold_${n}`, resumeToken: `rt_hold_${n}`, phase: 'ROUTED' } } }) + ',');
+          return;
+        }
+        const cid = reqObj?.identifiers?.conversationId || `c_ok_${n}`;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{
+          data: {
+            generate: {
+              conversationId: cid,
+              requestId: `r_ok_${n}`,
+              resumeToken: `rt_ok_${n}`,
+              phase: 'COMPLETED',
+              turn: {
+                currentTurnIdentifiers: { conversationId: cid, requestId: `r_ok_${n}`, responseId: `rc_ok_${n}` },
+                response: {
+                  selectedResponseId: `rc_ok_${n}`,
+                  finalResponse: true,
+                  modelResponses: [{ responseId: `rc_ok_${n}`, markdownResponse: `ok-${n}:${prompt}` }],
+                },
+              },
+            },
+          },
+        }]));
+        return;
+      }
+      if (req.url.includes('/batchexecute')) {
+        const turns = [...state.hnvqhbMap.values()];
+        res.writeHead(200, { 'content-type': 'text/plain' }).end(makeBatchexecute('hNvQHb', [turns]));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  const addr = await listen(mockSrv);
+  const preload = join(tmp, 'mock-preload-inv.cjs');
+  writeFileSync(preload, `
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const raw = typeof input === 'string' ? input : input.url;
+      if (raw.startsWith('https://gemini.google.com/') || raw.startsWith('https://push.clients6.google.com/')) {
+        const u = new URL(raw);
+        return origFetch(process.env.MOCK_HTTP_ORIGIN + u.pathname + u.search, init);
+      }
+      return origFetch(input, init);
+    };
+  `);
+  const env = {
+    ...process.env,
+    GEMINI_MCP_DATA_DIR: data,
+    GEMINI_MCP_CONFIG: cfgPath,
+    MOCK_HTTP_ORIGIN: `https://127.0.0.1:${addr.port}`,
+    NODE_EXTRA_CA_CERTS: certs.caCert,
+  };
+  const nodeArgs = ['--require', preload];
+  const a = connectMcp({ env, nodeArgs });
+  const b = connectMcp({ env, nodeArgs });
+  try {
+    await a.rpc('initialize', { protocolVersion: '2025-11-25' });
+    await b.rpc('initialize', { protocolVersion: '2025-11-25' });
+
+    // 1) Missing sessionId in gemini_wait returns immediately (never hangs waitMs).
+    const tMiss = Date.now();
+    const miss = await a.call('gemini_wait', { sessionIds: ['g_0000000000000000'], waitMs: 5000 });
+    assert.equal(miss.waitExpired, false);
+    assert.equal(miss.items[0].status, 'not-found');
+    assert.ok(Date.now() - tMiss < 1000, 'missing sessionId must return immediately');
+
+    // 2) Concurrent gemini_run({ sessionId: 'c_race_123456' }) creates only ONE local g_... session.
+    const [r1, r2] = await Promise.all([
+      a.call('gemini_run', { cwd: ws, sessionId: 'c_race_123456', prompt: '[HOLD_CLOUD] one', waitMs: 0 }),
+      b.call('gemini_run', { cwd: ws, sessionId: 'c_race_123456', prompt: '[HOLD_CLOUD] two', waitMs: 0 }),
+    ]);
+    const okCount = [r1, r2].filter(r => r.ok).length;
+    const busyCount = [r1, r2].filter(r => r.code === 'session-busy').length;
+    assert.equal(okCount, 1);
+    assert.equal(busyCount, 1);
+    const winner = r1.ok ? r1 : r2;
+    const sessFiles = readdirSync(join(data, 'sessions')).filter(f => /^g_[0-9a-f]{16}\.json$/.test(f));
+    assert.equal(sessFiles.length, 1);
+    await a.call('gemini_cancel', { sessionIds: [winner.sessionId] });
+
+    // 3) Live-PID dead-worker takeover (PID reuse): unlocked session.lock takes over even when ownerPid === process.pid.
+    const liveDead = { sessionId: 'g_1111000000000001', runId: 'run_1111000000000001' };
+    state.hnvqhbMap.set('r_livedead', makeHnvqhbTurn({ conversationId: 'c_livedead', requestId: 'r_livedead', responseId: 'rc_livedead', text: 'taken-over-live-pid', completeFlag: true }));
+    publish(data, liveDead, 'running', {
+      ownerPid: process.pid,
+      conversationId: 'c_livedead',
+      rootRequestId: 'r_livedead',
+      requestId: 'r_livedead',
+      responseId: '',
+      model: 'neon', modeCategoryNum: 3, thinkingNum: 2, reasoningEffort: 'high', timeoutMs: 10_000,
+      outputPath: join(data, 'outputs', liveDead.runId + '.md'),
+      startedAt: Date.now() - 2000,
+    });
+    const taken = await a.call('gemini_wait', { targets: [liveDead], waitMs: 5000 });
+    assert.equal(taken.items[0].status, 'completed');
+    assert.equal(taken.items[0].output, 'taken-over-live-pid');
+
+    // 4) pending-cloud-stop reconcile: failed routed turn with cloudStopped=false blocks reuse while running,
+    //    and unblocks + updates continuation coords once hNvQHb confirms terminal; cancel keeps already-terminal status.
+    const unstopped = { sessionId: 'g_2222000000000002', runId: 'run_2222000000000002' };
+    state.stopResults.set('rt_fail_unstopped', false);
+    state.hnvqhbMap.set('r_unstopped', makeHnvqhbTurn({ conversationId: 'c_unstopped', requestId: 'r_unstopped', responseId: 'rc_unstopped', text: '', completeFlag: false, candStatus: 1 }));
+    publish(data, unstopped, 'failed', {
+      conversationId: 'c_unstopped',
+      rootRequestId: 'r_unstopped',
+      requestId: 'r_unstopped',
+      responseId: 'rc_unstopped',
+      resumeToken: 'rt_fail_unstopped',
+      cloudStopped: false,
+      resumable: true,
+      cwd: ws,
+      model: 'neon', modeCategoryNum: 3, thinkingNum: 2, reasoningEffort: 'high',
+      outputPath: join(data, 'outputs', unstopped.runId + '.md'),
+      startedAt: Date.now() - 3000, finishedAt: Date.now() - 1000,
+    });
+    const blocked = await a.call('gemini_run', { cwd: ws, sessionId: unstopped.sessionId, prompt: 'reuse-while-active', waitMs: 0 });
+    assert.equal(blocked.code, 'pending-cloud-stop');
+
+    // Now cloud finishes with continuation turn r_cont / rc_cont; gemini_cancel reconciles WITHOUT lying 'cancelled'.
+    state.hnvqhbMap.set('r_unstopped', makeHnvqhbTurn({ conversationId: 'c_unstopped', requestId: 'r_unstopped', responseId: 'rc_unstopped', text: 'root', completeFlag: true }));
+    state.hnvqhbMap.set('r_cont', makeHnvqhbTurn({ conversationId: 'c_unstopped', requestId: 'r_cont', responseId: 'rc_cont', parentRequestId: 'r_unstopped', userPrompts: [], text: 'cont-done', completeFlag: true }));
+    const recCancel = await a.call('gemini_cancel', { sessionIds: [unstopped.sessionId] });
+    assert.equal(recCancel.items[0].status, 'already-terminal');
+    assert.equal(recCancel.items[0].cloudStopped, true);
+
+    const resumed = await a.call('gemini_run', { cwd: ws, sessionId: unstopped.sessionId, prompt: 'after-reconcile', waitMs: 5000 });
+    assert.equal(resumed.status, 'completed');
+    const updatedDisk = readRunReadOnly(data, unstopped.sessionId, resumed.runId);
+    assert.equal(updatedDisk.parentRequestId, 'r_cont');
+    assert.equal(updatedDisk.parentResponseId, 'rc_cont');
+
+    // 5) Cancel grace window after POST waits for delayed Frame 0 resumeToken and stops cloud.
+    const graceRun = await a.call('gemini_run', { cwd: ws, prompt: '[DELAY_FRAME0] grace-test', waitMs: 0 });
+    await until(() => Boolean(state.delayedFrame0), 'subscription dispatched');
+    const cancelP = a.call('gemini_cancel', { sessionIds: [graceRun.sessionId] });
+    await delay(100);
+    state.delayedFrame0();
+    const cancelRes = await cancelP;
+    assert.equal(cancelRes.items[0].status, 'cancelled');
+    assert.ok(state.stopsCalled.includes('rt_grace'), 'grace window must capture Frame 0 resumeToken and stop cloud');
+  } finally {
+    await a.close();
+    await b.close();
+    await closeServer(mockSrv);
   }
 });

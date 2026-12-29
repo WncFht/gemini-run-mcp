@@ -9,7 +9,7 @@ import { prepareTurnContext } from './context.mjs';
 import { buildWebUrl, formatErrorCode, resolveModelAndEffort } from './protocol.mjs';
 import { cloudSessionPattern, isOwnerDead, isRouted, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
 import * as store from './store.mjs';
-import { AuthExpiredError, configureProxy, executeTurn, scottyUpload, stopTurn } from './transport.mjs';
+import { AuthExpiredError, configureProxy, executeTurn, pollTurn, scottyUpload, stopTurn } from './transport.mjs';
 
 const { config: c } = store;
 // Must run before any auth CLI command or outbound fetch call.
@@ -124,11 +124,53 @@ function tick(ms, signal) {
   });
 }
 
-function tryStopCloud(auth, resumeToken, timeoutMs = Math.max(5000, c.cancelWaitMs)) {
+const inflightStops = new Map();
+const lastLockProbe = new Map();
+
+function stopCloudOnce(runId, auth, resumeToken, timeoutMs = Math.max(5000, c.cancelWaitMs), signal) {
   if (!resumeToken || !auth?.cookie) return Promise.resolve(false);
-  return stopTurn(auth, resumeToken, { timeoutMs })
+  if (inflightStops.has(runId)) return inflightStops.get(runId);
+  const p = stopTurn(auth, resumeToken, { timeoutMs, signal })
     .then(r => Boolean(r.stopped))
-    .catch(() => false);
+    .catch(() => false)
+    .finally(() => inflightStops.delete(runId));
+  inflightStops.set(runId, p);
+  return p;
+}
+
+async function reconcileCloudStop(prev, auth, timeoutMs = Math.max(5000, c.cancelWaitMs), signal) {
+  if (!prev || !isRouted(prev) || prev.cloudStopped !== false) return { stopped: true, state: prev };
+  const commit = patch => {
+    const updated = { ...prev, ...patch, cloudStopped: true, updatedAt: Date.now() };
+    store.remember(updated);
+    if (store.session(prev.sessionId)?.runId === prev.runId) store.save(updated);
+    return { stopped: true, state: updated };
+  };
+  if (prev.resumeToken && auth?.cookie) {
+    if (await stopCloudOnce(prev.runId, auth, prev.resumeToken, timeoutMs, signal)) return commit({});
+  }
+  signal?.throwIfAborted();
+  if (!auth?.cookie) return { stopped: false, state: prev };
+  try {
+    const probe = await pollTurn(auth, {
+      conversationId: prev.conversationId,
+      rootRequestId: prev.rootRequestId || prev.requestId,
+      requestId: prev.requestId,
+      responseId: prev.responseId,
+      clientTurnId: prev.clientTurnId || '',
+      timeoutMs: 0,
+      signal,
+    });
+    if (probe.done && !probe.rpcError) {
+      return commit({
+        ...(probe.requestId ? { requestId: probe.requestId } : {}),
+        ...(probe.responseId ? { responseId: probe.responseId } : {}),
+      });
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+  return { stopped: false, state: prev };
 }
 
 function resolveCwd(requestedCwd, fallbackCwd) {
@@ -145,10 +187,15 @@ function validateGitDiff(gitDiff) {
   if (!val || val.startsWith('-')) throw new Error('Invalid gitDiff ref (must be non-empty and not start with "-").');
 }
 
-async function tryRefreshAuth(prevUpdatedAt = 0) {
+async function tryRefreshAuth(prevUpdatedAt = 0, signal) {
   if (!c.autoRefresh) return null;
-  const r = await refreshAuthSingleflight(store.dataDir, prevUpdatedAt, { browser: c.browser, autoRefresh: true })
-    .catch(err => { console.error('Auth refresh failed:', err.message); return null; });
+  if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+  const r = await refreshAuthSingleflight(store.dataDir, prevUpdatedAt, { browser: c.browser, autoRefresh: true, signal })
+    .catch(err => {
+      if (signal?.aborted) throw err;
+      console.error('Auth refresh failed:', err.message);
+      return null;
+    });
   return r?.refreshed && r.auth ? r.auth : null;
 }
 
@@ -190,7 +237,7 @@ function createThrottledSaver(state) {
     if (!force && now - lastSavedAt < 1000 && state.phase === lastPhase) return;
     lastSavedAt = now; lastPhase = state.phase;
     state.updatedAt = now; state.durationMs = now - state.startedAt;
-    store.save(state);
+    try { store.save(state); } catch (err) { console.error('Failed to save progress', state.runId, err.message); }
     wake();
   };
 }
@@ -210,13 +257,29 @@ function applyTurnFields(state, src, authuser) {
 
 function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null, modelSpec, timeoutMs, unlock, releaseSlot, takeover = false }) {
   const controller = new AbortController();
+  const cancelController = new AbortController();
   let latestText = '';
+  let subscriptionDispatched = false;
+  let cancelGraceTimer = null;
+  const triggerCancel = () => {
+    if (cancelController.signal.aborted) return;
+    cancelController.abort('cancel');
+    if (subscriptionDispatched && !takeover && !state.resumeToken && !isRouted(state)) {
+      const graceMs = Math.min(Math.floor(c.cancelWaitMs / 2), 1500);
+      if (graceMs > 0) {
+        cancelGraceTimer = setTimeout(() => controller.abort('cancel'), graceMs);
+        cancelGraceTimer.unref?.();
+        return;
+      }
+    }
+    controller.abort('cancel');
+  };
   const abortPollTimer = setInterval(() => {
-    if (store.hasAbortRequest(state.sessionId, state.runId)) controller.abort('cancel');
+    if (store.hasAbortRequest(state.sessionId, state.runId)) triggerCancel();
   }, 500);
   abortPollTimer.unref?.();
   const saveProgress = createThrottledSaver(state);
-  workers.set(state.runId, { state, controller, unlock, releaseSlot, abortPollTimer, getText: () => latestText });
+  workers.set(state.runId, { state, controller, cancel: triggerCancel, unlock, releaseSlot, abortPollTimer, getText: () => latestText });
 
   const deadlineMs = takeover ? Math.max(state.startedAt + timeoutMs, Date.now() + 20_000) : state.startedAt + timeoutMs;
 
@@ -224,6 +287,12 @@ function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null
     let result;
     try {
       let curAuth = auth, retriedAuth = false;
+      const finishCancelled = async () => {
+        if (!closing && (state.resumeToken || isRouted(state))) {
+          state.cloudStopped = await stopCloudOnce(state.runId, curAuth, state.resumeToken);
+        }
+        return { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText };
+      };
       for (;;) {
         const isTakeover = takeover || isRouted(state);
         const identifiers = isTakeover
@@ -244,18 +313,41 @@ function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null
             identifiers, attachments, takeover: isTakeover,
             timeoutMs: Math.max(1000, deadlineMs - Date.now()),
             signal: controller.signal,
+            cancelSignal: cancelController.signal,
           }, {
-            onRouted: ({ conversationId, rootRequestId, requestId, resumeToken, clientTurnId }) => saveProgress({
-              conversationId,
-              rootRequestId: state.rootRequestId || rootRequestId || requestId,
-              requestId,
-              ...(resumeToken ? { resumeToken } : {}),
-              ...(clientTurnId ? { clientTurnId } : {}),
-              ...(sentHashes && Object.keys(sentHashes).length ? { syncedFiles: { ...(state.syncedFiles || {}), ...sentHashes } } : {}),
-              webUrl: buildWebUrl(conversationId, curAuth.authuser),
-              resumable: true,
-              phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
-            }, true),
+            onDispatch: () => { subscriptionDispatched = true; },
+            onDispatchReset: () => {
+              subscriptionDispatched = false;
+              if (cancelController.signal.aborted) {
+                clearTimeout(cancelGraceTimer);
+                controller.abort('cancel');
+              }
+            },
+            onResumeToken: resumeToken => {
+              saveProgress({ resumeToken }, true);
+              if (cancelController.signal.aborted) {
+                clearTimeout(cancelGraceTimer);
+                controller.abort('cancel');
+              }
+            },
+            onRouted: ({ conversationId, rootRequestId, requestId, responseId, resumeToken, clientTurnId }) => {
+              saveProgress({
+                conversationId,
+                rootRequestId: state.rootRequestId || rootRequestId || requestId,
+                requestId,
+                ...(responseId ? { responseId } : {}),
+                ...(resumeToken ? { resumeToken } : {}),
+                ...(clientTurnId ? { clientTurnId } : {}),
+                ...(sentHashes && Object.keys(sentHashes).length ? { syncedFiles: { ...(state.syncedFiles || {}), ...sentHashes } } : {}),
+                webUrl: buildWebUrl(conversationId, curAuth.authuser),
+                resumable: true,
+                phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
+              }, true);
+              if (cancelController.signal.aborted && (resumeToken || state.resumeToken)) {
+                clearTimeout(cancelGraceTimer);
+                controller.abort('cancel');
+              }
+            },
             onProgress: p => saveProgress({
               ...(p.phase ? { phase: p.phase } : {}),
               ...(p.requestId ? { requestId: p.requestId } : {}),
@@ -265,53 +357,78 @@ function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null
               ...(p.textPreview ? { preview: p.textPreview } : {}),
             }),
           });
+          clearTimeout(cancelGraceTimer);
           if (res.text) latestText = res.text;
           applyTurnFields(state, res, curAuth.authuser);
-          if (sentHashes && Object.keys(sentHashes).length && (res.done || state.conversationId)) {
+          if (sentHashes && Object.keys(sentHashes).length && isRouted(state) && res.phase !== 'FAILED' && !res.errors?.length) {
             state.syncedFiles = { ...(state.syncedFiles || {}), ...sentHashes };
           }
-          if (controller.signal.aborted || res.aborted) result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText };
-          else if (res.stopped || res.phase === 'STOPPED') result = { status: 'cancelled', error: 'Stopped on Gemini cloud.', fullText: latestText };
-          else if (res.blockingCard) result = { status: 'needs_input', error: '', fullText: latestText };
-          else if (res.errors?.length) {
+          const naturallyCompleted = res.done && !res.aborted && !res.stopped && !res.errors?.length && !res.rpcError && !res.timedOut && res.phase !== 'FAILED';
+          if (naturallyCompleted && res.blockingCard) {
+            result = { status: 'needs_input', error: '', fullText: latestText };
+          } else if (naturallyCompleted && latestText.trim()) {
+            result = { status: 'completed', error: '', fullText: latestText };
+          } else if (controller.signal.aborted || cancelController.signal.aborted || res.aborted) {
+            result = await finishCancelled();
+          } else if (res.stopped || res.phase === 'STOPPED') {
+            state.cloudStopped = true;
+            result = { status: 'cancelled', error: 'Stopped on Gemini cloud.', fullText: latestText };
+          } else if (res.blockingCard) {
+            result = { status: 'needs_input', error: '', fullText: latestText };
+          } else if (res.errors?.length) {
             state.errorCode = formatErrorCode(res.errors[0]);
             result = { status: 'failed', error: res.errors[0].message || JSON.stringify(res.errors[0]).slice(0, 300), fullText: latestText };
           } else if (res.rpcError) {
             state.errorCode = res.errorCode || 'rpc_error';
+            if (isRouted(state)) state.cloudStopped = false;
             result = { status: 'failed', error: `Gemini RPC error (${state.errorCode}).`, fullText: latestText };
           } else if (res.timedOut) {
             state.errorCode = 'timeout';
-            if (state.resumeToken) {
-              const cloudStopped = await tryStopCloud(curAuth, state.resumeToken);
+            if (state.resumeToken || isRouted(state)) {
+              const cloudStopped = await stopCloudOnce(state.runId, curAuth, state.resumeToken);
               state.cloudStopped = cloudStopped;
               const warn = cloudStopped ? '' : ' Cloud stop unconfirmed; wait or start a new session before retrying.';
               result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.${warn}`, fullText: latestText };
             } else {
               result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
             }
-          } else if (res.phase === 'FAILED') result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
-          else if (!latestText.trim()) {
+          } else if (res.phase === 'FAILED') {
+            result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
+          } else if (!latestText.trim()) {
             state.errorCode = res.done || res.emptyResponse ? 'empty_response' : 'incomplete_turn';
+            if (!res.done && !res.emptyResponse && isRouted(state)) state.cloudStopped = false;
             result = {
               status: 'failed',
               error: res.done || res.emptyResponse ? 'Gemini completed without returning any text.' : 'Turn ended before completion without output.',
               fullText: '',
             };
-          } else result = { status: 'completed', error: '', fullText: latestText };
+          } else {
+            result = { status: 'completed', error: '', fullText: latestText };
+          }
           break;
         } catch (err) {
-          if (controller.signal.aborted) { result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText }; break; }
+          clearTimeout(cancelGraceTimer);
+          if (controller.signal.aborted || cancelController.signal.aborted) {
+            result = await finishCancelled();
+            break;
+          }
           if (err instanceof AuthExpiredError && !retriedAuth) {
             retriedAuth = true;
-            const next = await tryRefreshAuth(curAuth.updatedAt);
-            if (controller.signal.aborted) { result = { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText }; break; }
+            const refreshSignal = AbortSignal.any([controller.signal, cancelController.signal]);
+            const next = await tryRefreshAuth(curAuth.updatedAt, refreshSignal).catch(() => null);
+            if (controller.signal.aborted || cancelController.signal.aborted) {
+              result = await finishCancelled();
+              break;
+            }
             if (next) { curAuth = next; continue; }
           }
           if (err instanceof AuthExpiredError) {
             state.errorCode = 'auth_expired';
+            if (isRouted(state)) state.cloudStopped = false;
             result = { status: 'failed', error: authExpiredMsg, fullText: latestText };
             break;
           }
+          if (isRouted(state)) state.cloudStopped = false;
           result = { status: 'failed', error: err.message, fullText: latestText };
           break;
         }
@@ -319,6 +436,7 @@ function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null
     } catch (err) {
       result = { status: 'failed', error: err.message, fullText: latestText };
     }
+    clearTimeout(cancelGraceTimer);
     if (!closing) {
       for (let retryMs = 250; !closing; retryMs = Math.min(retryMs * 2, 5000)) {
         try { store.finish(state, result.status, result.error, result.fullText); break; }
@@ -329,21 +447,44 @@ function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null
     try { releaseSlot?.(); } catch { /* ignore */ }
     try { unlock?.(); } catch { /* ignore */ }
     workers.delete(state.runId);
+    lastLockProbe.delete(state.runId);
     wake();
   })();
 }
 
-function maybeTakeover(state) {
-  if (closing || !isOwnerDead(state) || !isRouted(state)) return state;
+async function maybeTakeover(state) {
+  if (closing || !state || state.status !== 'running' || workers.has(state.runId)) return state;
+  if (!isOwnerDead(state)) {
+    const now = Date.now();
+    if (now - (lastLockProbe.get(state.runId) || 0) < 1000) return state;
+    lastLockProbe.set(state.runId, now);
+  }
   const unlock = store.acquireSessionLock(state.sessionId);
   if (!unlock) return state;
   let transferred = false;
   try {
-    const fresh = store.session(state.sessionId);
-    if (!fresh || fresh.runId !== state.runId || !isOwnerDead(fresh) || !isRouted(fresh)) return fresh || state;
+    let fresh = store.session(state.sessionId);
+    if (!fresh || fresh.runId !== state.runId || fresh.status !== 'running') {
+      lastLockProbe.delete(state.runId);
+      return fresh || state;
+    }
+    fresh = store.recover(fresh, state.runId);
+    if (fresh.status !== 'running') {
+      lastLockProbe.delete(state.runId);
+      return fresh;
+    }
     const auth = readAuth(store.dataDir);
+    if (store.hasAbortRequest(fresh.sessionId, fresh.runId)) {
+      if (fresh.resumeToken || isRouted(fresh)) {
+        fresh.cloudStopped = await stopCloudOnce(fresh.runId, auth, fresh.resumeToken);
+      }
+      if (closing) return fresh;
+      lastLockProbe.delete(state.runId);
+      return store.finish(fresh, 'cancelled', 'Cancelled by user (owner was offline).', fresh.preview || '');
+    }
     if (!auth?.cookie) {
       fresh.errorCode = 'auth_expired';
+      lastLockProbe.delete(state.runId);
       return store.finish(fresh, 'failed', 'Cannot resume polling: auth.json missing. Run `gemini-run-mcp auth login`.', fresh.preview || '');
     }
     // Never acquire slotLock on hNvQHb takeover to prevent deadlock when all slots are busy.
@@ -360,18 +501,35 @@ async function run(a, signal) {
   validateGitDiff(a.gitDiff);
   let auth = readAuth(store.dataDir);
   if (!auth?.cookie) return errorResult('auth_expired', 'Not authenticated. Run `gemini-run-mcp auth login` or `gemini-run-mcp auth import`.');
-  if (auth.authStatus !== 'ok') auth = (await tryRefreshAuth(auth.updatedAt || 0)) || auth;
+  if (auth.authStatus !== 'ok') auth = (await tryRefreshAuth(auth.updatedAt || 0, signal)) || auth;
+  signal?.throwIfAborted();
   if (auth.authStatus !== 'ok') return errorResult('auth_expired', authExpiredMsg);
 
-  let sessionId = a.sessionId, seedConversationId = '';
-  if (sessionId && cloudSessionPattern.test(sessionId)) {
-    const existing = store.findSessionByConversationId(sessionId);
-    if (existing) sessionId = existing.sessionId;
-    else { seedConversationId = sessionId; sessionId = store.id('g'); }
-  } else if (!sessionId) sessionId = store.id('g');
-
+  let sessionId = a.sessionId, seedConversationId = '', cloudUnlock = null;
   let unlock, releaseSlot, transferred = false;
   try {
+    if (sessionId && cloudSessionPattern.test(sessionId)) {
+      const cloudId = sessionId;
+      cloudUnlock = store.acquireSessionLock(`cloud-${cloudId}`);
+      while (!cloudUnlock) {
+        signal?.throwIfAborted();
+        if (closing) throw new Error('Server shutting down');
+        await delay(100);
+        cloudUnlock = store.acquireSessionLock(`cloud-${cloudId}`);
+      }
+      const existing = store.findSessionByConversationId(cloudId);
+      if (existing) {
+        sessionId = existing.sessionId;
+        cloudUnlock();
+        cloudUnlock = null;
+      } else {
+        seedConversationId = cloudId;
+        sessionId = store.id('g');
+      }
+    } else if (!sessionId) {
+      sessionId = store.id('g');
+    }
+
     let prev = null;
     if (a.sessionId && !seedConversationId) {
       if (!store.session(sessionId)) return errorResult('not-found', 'Unknown session.', { sessionId });
@@ -384,11 +542,19 @@ async function run(a, signal) {
           return errorResult('session-busy', 'Session is already running.' + hint, { sessionId, activeRunId: active.runId });
         }
         if (closing) throw new Error('Server shutting down');
-        await delay(10);
+        await delay(100);
         unlock = store.acquireSessionLock(sessionId);
       }
       prev = store.recover(store.session(sessionId));
       if (prev.status === 'running') return errorResult('session-busy', 'Session still has a routed running turn; call gemini_wait to recover it.', { sessionId, activeRunId: prev.runId });
+      if (isRouted(prev) && prev.cloudStopped === false) {
+        const rec = await reconcileCloudStop(prev, auth, undefined, signal);
+        signal?.throwIfAborted();
+        prev = rec.state;
+        if (!rec.stopped) {
+          return errorResult('pending-cloud-stop', 'Previous turn could not be confirmed stopped on Gemini cloud; retry or call gemini_cancel before reusing this session.', { sessionId, activeRunId: prev.runId });
+        }
+      }
       if (!prev.conversationId) return errorResult('not-resumable', 'No cloud conversationId was recorded.', { sessionId });
     }
 
@@ -421,9 +587,10 @@ async function run(a, signal) {
         });
         break;
       } catch (err) {
+        if (signal?.aborted) throw err;
         if (err instanceof AuthExpiredError && !retriedCtxAuth) {
           retriedCtxAuth = true;
-          const next = await tryRefreshAuth(auth.updatedAt);
+          const next = await tryRefreshAuth(auth.updatedAt, signal);
           if (next) { auth = next; continue; }
         }
         if (err instanceof AuthExpiredError) return errorResult('auth_expired', authExpiredMsg);
@@ -452,6 +619,7 @@ async function run(a, signal) {
     if (prev) store.remember(prev);
     store.clearAbortRequest(sessionId, runId);
     store.save(state);
+    if (cloudUnlock) { cloudUnlock(); cloudUnlock = null; }
     launchWorker({ state, auth, prompt: ctx.inlineText ? `${ctx.inlineText}\n\n${a.prompt}` : a.prompt, attachments: ctx.attachments, sentHashes: ctx.sentHashes, modelSpec, timeoutMs, unlock, releaseSlot });
     transferred = true;
 
@@ -466,7 +634,10 @@ async function run(a, signal) {
       slots: store.slotSummary(),
       next: `Wait with \`gemini-run-wait --mode any ${sessionId}:${runId}\` then gemini_wait({ targets, waitMs: 0 }), or call gemini_wait({ targets }).`,
     };
-  } finally { if (!transferred) { releaseSlot?.(); unlock?.(); } }
+  } finally {
+    cloudUnlock?.();
+    if (!transferred) { releaseSlot?.(); unlock?.(); }
+  }
 }
 
 const missing = sessionId => ({ sessionId, status: 'not-found' });
@@ -474,24 +645,24 @@ function snapshot(explicit) {
   const states = (explicit ?? store.sessionIds()).map(id => store.session(id) || missing(id));
   return explicit ? states : states.filter(s => s.status === 'running');
 }
-function inspect(target) {
+async function inspect(target) {
   if (!target.runId) {
     if (target.status === 'not-found') return target;
     const s = store.current(target.sessionId);
-    return s ? maybeTakeover(s) : missing(target.sessionId);
+    return s ? await maybeTakeover(s) : missing(target.sessionId);
   }
   const s = store.current(target.sessionId, target.runId);
-  return s?.sessionId === target.sessionId && s.runId === target.runId ? maybeTakeover(s) : { ...target, status: 'not-found' };
+  return s?.sessionId === target.sessionId && s.runId === target.runId ? await maybeTakeover(s) : { ...target, status: 'not-found' };
 }
 async function collect(targets, mode, waitMs, includeOutput, recent, signal) {
   const deadline = performance.now() + waitMs;
   let states, ready;
   for (;;) {
     signal?.throwIfAborted();
-    states = targets.map(inspect);
-    const missingPair = states.some(s => s.runId && s.status === 'not-found');
-    const done = s => TERMINAL_STATUSES.has(s.status) && !(s.runId && s.status === 'not-found');
-    ready = missingPair || !states.length || (mode === 'all' ? states.every(done) : states.some(done));
+    states = await Promise.all(targets.map(inspect));
+    const hasMissing = states.some(s => s.status === 'not-found');
+    const done = s => TERMINAL_STATUSES.has(s.status);
+    ready = hasMissing || !states.length || (mode === 'all' ? states.every(done) : states.some(done));
     const remaining = deadline - performance.now();
     if (ready || remaining <= 0) break;
     await tick(remaining, signal);
@@ -510,54 +681,85 @@ async function cancel(a) {
   const stopPromises = new Map();
   const stopTimeoutMs = Math.max(5000, c.cancelWaitMs);
   for (const s of targets.filter(s => s.status === 'running')) {
+    if (store.hasPendingOrTerminal(s)) continue;
     store.requestAbort(s.sessionId, s.runId);
-    workers.get(s.runId)?.controller.abort('cancel');
+    workers.get(s.runId)?.cancel();
     if (s.resumeToken && auth?.cookie) {
-      stopPromises.set(s.runId, tryStopCloud(auth, s.resumeToken, stopTimeoutMs));
+      stopPromises.set(s.runId, stopCloudOnce(s.runId, auth, s.resumeToken, stopTimeoutMs));
     }
   }
   const deadline = performance.now() + c.cancelWaitMs;
   const items = await Promise.all(targets.map(async target => {
     const { sessionId, runId, webUrl } = target;
-    const resolveCloudStopped = async () => {
-      if (!stopPromises.has(runId)) return {};
-      const rem = Math.max(0, deadline - performance.now());
-      const settled = await Promise.race([
-        stopPromises.get(runId),
-        rem > 0 ? delay(rem).then(() => undefined) : Promise.resolve(undefined),
-      ]);
-      return settled === undefined ? {} : { cloudStopped: settled };
+    const resolveCloudStopped = async (fallbackState = null) => {
+      if (stopPromises.has(runId)) {
+        const rem = Math.max(0, deadline - performance.now());
+        const settled = await Promise.race([
+          stopPromises.get(runId),
+          rem > 0 ? delay(rem).then(() => undefined) : Promise.resolve(undefined),
+        ]);
+        if (settled !== undefined) return { cloudStopped: settled };
+      }
+      if (typeof fallbackState?.cloudStopped === 'boolean') return { cloudStopped: fallbackState.cloudStopped };
+      return {};
     };
-    const base = async status => ({
+    const base = async (status, fallbackState = null) => ({
       sessionId,
       ...(runId ? { runId } : {}),
       status,
       ...(webUrl ? { webUrl } : {}),
-      ...(status !== 'not-found' && status !== 'already-terminal' ? await resolveCloudStopped() : {}),
+      ...(status !== 'not-found' && status !== 'already-terminal' ? await resolveCloudStopped(fallbackState) : {}),
     });
     if (!runId) return base('not-found');
-    if (target.status !== 'running') return base('already-terminal');
-    for (;;) {
-      const s = store.current(sessionId, runId);
-      if (s?.status === 'running' && isOwnerDead(s)) {
+    if (target.status !== 'running') {
+      if (isRouted(target) && target.cloudStopped === false) {
         const unlock = store.acquireSessionLock(sessionId);
         if (unlock) {
           try {
             const fresh = store.session(sessionId);
+            if (fresh?.runId === runId && isRouted(fresh) && fresh.cloudStopped === false) {
+              const rec = await reconcileCloudStop(fresh, auth, stopTimeoutMs);
+              return { sessionId, runId, status: 'already-terminal', ...(webUrl ? { webUrl } : {}), cloudStopped: rec.stopped };
+            }
+          } finally { unlock(); }
+        }
+      }
+      return base('already-terminal');
+    }
+    for (;;) {
+      const s = store.current(sessionId, runId);
+      if (s?.status === 'running' && !workers.has(runId)) {
+        const unlock = store.acquireSessionLock(sessionId);
+        if (unlock) {
+          try {
+            let fresh = store.session(sessionId);
             if (fresh?.runId === runId && fresh.status === 'running') {
-              store.finish(fresh, 'cancelled', 'Cancelled by user (owner was offline).', fresh.preview || '');
-              return base('cancelled');
+              fresh = store.recover(fresh, runId);
+              if (fresh.status !== 'running') {
+                return base(fresh.status === 'cancelled' ? 'cancelled' : 'already-terminal', fresh);
+              }
+              if (fresh.resumeToken && auth?.cookie && !stopPromises.has(runId)) {
+                stopPromises.set(runId, stopCloudOnce(runId, auth, fresh.resumeToken, stopTimeoutMs));
+              }
+              const cs = await resolveCloudStopped(fresh);
+              if (typeof cs.cloudStopped === 'boolean') fresh.cloudStopped = cs.cloudStopped;
+              else if (isRouted(fresh)) fresh.cloudStopped = false;
+              const finished = store.finish(fresh, 'cancelled', 'Cancelled by user (owner was offline).', fresh.preview || '');
+              return base('cancelled', finished);
             }
           } finally { unlock(); }
         }
       }
       if (s && s.status !== 'running') {
-        if (store.session(sessionId)?.runId !== runId) return base(s.status === 'cancelled' ? 'cancelled' : 'already-terminal');
+        if (store.session(sessionId)?.runId !== runId) return base(s.status === 'cancelled' ? 'cancelled' : 'already-terminal', s);
         const unlock = store.acquireSessionLock(sessionId);
-        if (unlock) { unlock(); return base(s.status === 'cancelled' ? 'cancelled' : 'already-terminal'); }
+        if (unlock) { unlock(); return base(s.status === 'cancelled' ? 'cancelled' : 'already-terminal', s); }
       }
       const left = deadline - performance.now();
-      if (left <= 0) return { ...(await base('cancelling')), sinceUpdateSec: sinceUpdateSec(s?.updatedAt) };
+      if (left <= 0) {
+        if (s && s.status !== 'running') return base(s.status === 'cancelled' ? 'cancelled' : 'already-terminal', s);
+        return { ...(await base('cancelling', s)), sinceUpdateSec: sinceUpdateSec(s?.updatedAt) };
+      }
       await tick(left);
     }
   }));
@@ -632,12 +834,16 @@ function startMcpServer() {
     for (const w of workers.values()) {
       clearInterval(w.abortPollTimer);
       const s = w.state;
-      if (isRouted(s)) {
-        // Never stop cloud generation on shutdown; clear ownerPid so next gemini_wait resumes via hNvQHb.
-        s.ownerPid = null; s.updatedAt = Date.now(); s.durationMs = s.updatedAt - s.startedAt;
-        try { store.save(s); } catch { /* best effort */ }
-      } else {
-        try { store.finish({ ...s, errorCode: 'shutdown' }, 'failed', 'server shutdown before routed', w.getText?.() || ''); } catch { /* best effort */ }
+      let alreadyFinalizing = false;
+      try { alreadyFinalizing = store.hasPendingOrTerminal(s); } catch { alreadyFinalizing = true; }
+      if (!alreadyFinalizing) {
+        if (isRouted(s) || s.resumeToken || store.hasAbortRequest(s.sessionId, s.runId)) {
+          // Never stop cloud generation on shutdown; clear ownerPid so next gemini_wait resumes via hNvQHb.
+          s.ownerPid = null; s.updatedAt = Date.now(); s.durationMs = s.updatedAt - s.startedAt;
+          try { store.save(s); } catch { /* best effort */ }
+        } else {
+          try { store.finish({ ...s, errorCode: 'shutdown' }, 'failed', 'server shutdown before routed', w.getText?.() || ''); } catch { /* best effort */ }
+        }
       }
       w.controller.abort('shutdown');
       try { w.releaseSlot?.(); } catch { /* ignore */ }

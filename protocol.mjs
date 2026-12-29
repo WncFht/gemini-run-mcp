@@ -635,6 +635,18 @@ function decodeHnvqhbTurn(t) {
   };
 }
 
+export function parseValidXsrfToken(raw, contentType = '') {
+  if (/(?:text\/html|application\/xhtml\+xml)/i.test(String(contentType || ''))) return '';
+  const tok = String(raw || '').replace(/\r?\n$/, '');
+  if (!tok || tok.startsWith('<') || !/^[\x21-\x7e]{1,512}$/.test(tok)) return '';
+  try {
+    new Headers({ 'X-Framework-XSRF-Token': tok });
+    return tok;
+  } catch {
+    return '';
+  }
+}
+
 export function parseHnvqhbResponse(
   rawText,
   { rootReqId = '', targetReqId = '', targetRespId = '', clientTurnId = '' } = {},
@@ -649,7 +661,11 @@ export function parseHnvqhbResponse(
   for (const entry of entries) {
     if (entry[0] === 'er') {
       sawBatchFrame = true;
-      return { authExpired: true, turn: null, errorCode: String(entry[2] ?? 'er') };
+      const code = String(entry[2] ?? 'er');
+      if (AUTH_ERROR_CODES.has(code)) {
+        return { authExpired: true, turn: null, errorCode: code };
+      }
+      return { authExpired: false, turn: null, rpcError: true, errorCode: code };
     }
     if (entry[0] === 'wrb.fr' && entry[1] === 'hNvQHb') {
       sawBatchFrame = true;
@@ -679,11 +695,17 @@ export function parseHnvqhbResponse(
 
   // hNvQHb returns newest-first; reverse to chronological order.
   const turns = rawTurns.map(decodeHnvqhbTurn).filter(Boolean).reverse();
-  const root =
-    (anchorReqId && turns.find(t => t.requestId === anchorReqId)) ||
-    (targetRespId && turns.find(t => t.responseId === targetRespId)) ||
-    (clientTurnId && turns.find(t => t.clientTurnId === clientTurnId)) ||
-    null;
+  const root = anchorReqId
+    ? (
+        turns.find(t => t.requestId === anchorReqId) ||
+        (targetRespId && turns.find(t => t.responseId === targetRespId && t.isSystemContinuation && t.parentRequestId === anchorReqId)) ||
+        null
+      )
+    : (
+        (targetRespId && turns.find(t => t.responseId === targetRespId)) ||
+        (clientTurnId && turns.find(t => t.clientTurnId === clientTurnId)) ||
+        null
+      );
   if (!root) return { authExpired: false, turn: null };
 
   // Walk immutable root -> system continuation chain; pick latest surviving sibling by timestamp.
@@ -726,7 +748,7 @@ export function parseHnvqhbResponse(
     authExpired: false,
     turn: {
       conversationId: cur.conversationId,
-      rootRequestId: root.requestId,
+      rootRequestId: anchorReqId || root.requestId,
       requestId: cur.requestId,
       responseId: cur.responseId,
       isRootTurn: cur.requestId === root.requestId,

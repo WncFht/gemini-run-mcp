@@ -359,7 +359,7 @@ export async function prepareTurnContext({
     const binaryMime = sniffBinaryMime(buf);
     if (binaryMime) {
       if (entry.explicit) {
-        binaries.push({ name: basename(entry.realPath), mimeType: binaryMime, data: buf });
+        binaries.push({ name: basename(entry.realPath), relPath: entry.relPath, mimeType: binaryMime, data: buf });
       } else {
         skippedBinary++;
       }
@@ -430,7 +430,18 @@ export async function prepareTurnContext({
   const encodedBytes = bundleText ? encodeURIComponent(bundleText).length : 0;
   const shouldInline = Boolean(bundleText) && encodedBytes <= maxInlineBytes;
 
-  const toUpload = [...binaries];
+  const binaryNameCounts = new Map();
+  for (const b of binaries) binaryNameCounts.set(b.name, (binaryNameCounts.get(b.name) || 0) + 1);
+  const usedNames = new Set(['context-bundle.txt']);
+  const toUpload = binaries.map(b => {
+    let base = binaryNameCounts.get(b.name) > 1 || usedNames.has(b.name)
+      ? b.relPath.replaceAll('/', '__')
+      : b.name;
+    let name = base;
+    for (let i = 1; usedNames.has(name); i++) name = `${i}__${base}`;
+    usedNames.add(name);
+    return { ...b, name };
+  });
   if (bundleText && !shouldInline) {
     toUpload.push({
       name: 'context-bundle.txt',

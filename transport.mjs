@@ -13,6 +13,7 @@ import {
   extractFrameSnapshot,
   formatErrorCode,
   parseHnvqhbResponse,
+  parseValidXsrfToken,
   resolveRpcPrefix,
 } from './protocol.mjs';
 
@@ -109,24 +110,37 @@ async function refreshXsrfToken(auth, { origin = PROTO.origin, timeoutMs = 15_00
     try { await res.body?.cancel(); } catch { /* ignore */ }
     throw new AuthExpiredError(`XSRF refresh HTTP ${res.status}`, { statusCode: res.status });
   }
-  if (res.status === 429 || res.status >= 500) {
+  if (res.status !== 200) {
     try { await res.body?.cancel(); } catch { /* ignore */ }
     throw new Error(`XSRF refresh HTTP ${res.status}`);
   }
-  const tok = (await res.text()).trim();
-  if (!res.ok || !tok || tok.startsWith('<') || /[\r\n]/.test(tok) || tok.length > 512) {
-    throw new AuthExpiredError(`XSRF refresh failed (HTTP ${res.status})`, { statusCode: res.status || 401 });
+  const tok = parseValidXsrfToken(await res.text(), res.headers.get('content-type') || '');
+  if (!tok) {
+    throw new AuthExpiredError('XSRF refresh returned invalid token', { statusCode: 401 });
   }
   if (auth && typeof auth === 'object') auth.graphqlXsrf = tok;
   if (auth?.cookie) xsrfCache.set(xsrfCacheKey(auth, effOrigin), { from: prevXsrf, token: tok });
   return tok;
 }
 
-async function graphqlPost(url, body, auth, { extHeader = '', origin = PROTO.origin, timeoutMs = 20_000, signal } = {}) {
+async function graphqlPost(
+  url,
+  body,
+  auth,
+  { extHeader = '', origin = PROTO.origin, timeoutMs = 20_000, signal, preSendSignal, onDispatch, onDispatchReset } = {},
+) {
   const effOrigin = String(origin).replace(/\/+$/, '');
   const authuser = String(auth?.authuser || '0').trim() || '0';
   const deadline = Date.now() + timeoutMs;
   const rem = () => Math.max(1000, deadline - Date.now());
+  const checkPreSend = () => {
+    if (preSendSignal?.aborted) throw (preSendSignal.reason instanceof Error ? preSendSignal.reason : new Error('aborted'));
+    if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+  };
+  const preSignal = () => {
+    const list = [signal, preSendSignal].filter(Boolean);
+    return list.length > 1 ? AbortSignal.any(list) : list[0];
+  };
   const send = xsrf => {
     const reqSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(rem())])
@@ -147,14 +161,21 @@ async function graphqlPost(url, body, auth, { extHeader = '', origin = PROTO.ori
       signal: reqSignal,
     });
   };
+  checkPreSend();
   const diskXsrf = auth?.graphqlXsrf || '';
   const cached = auth?.cookie ? xsrfCache.get(xsrfCacheKey(auth, effOrigin)) : null;
   let xsrf = cached && (!diskXsrf || cached.from === diskXsrf) ? cached.token : diskXsrf;
-  if (!xsrf) xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal, prevXsrf: diskXsrf });
+  if (!xsrf) xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal: preSignal(), prevXsrf: diskXsrf });
+  checkPreSend();
+  onDispatch?.();
   let res = await send(xsrf);
   if (res.status === 400) {
     try { await res.body?.cancel(); } catch { /* ignore */ }
-    xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal, prevXsrf: diskXsrf });
+    onDispatchReset?.();
+    checkPreSend();
+    xsrf = await refreshXsrfToken(auth, { origin: effOrigin, timeoutMs: rem(), signal: preSignal(), prevXsrf: diskXsrf });
+    checkPreSend();
+    onDispatch?.();
     res = await send(xsrf);
   }
   if (res.status === 401 || res.status === 403) {
@@ -173,13 +194,20 @@ export async function submitTurn(
     attachments = [],
     turnId = randomUUID(),
     timeoutMs = 30_000,
+    resumeTokenWaitMs = 1500,
     signal,
+    cancelSignal,
     origin = PROTO.origin,
     locale = auth?.locale || 'en-US',
     timezone,
+    onDispatch,
+    onDispatchReset,
+    onResumeToken,
+    onRouted,
   },
 ) {
   if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+  if (cancelSignal?.aborted) throw (cancelSignal.reason instanceof Error ? cancelSignal.reason : new Error('aborted'));
   const effOrigin = String(origin).replace(/\/+$/, '');
   const { gqlSubscribeUrl } = buildRpcEndpoints(resolveRpcPrefix(auth), effOrigin);
   const { body } = buildSubscribeBody({ prompt, turnId, auth, modelSpec, identifiers, attachments });
@@ -199,6 +227,9 @@ export async function submitTurn(
     origin: effOrigin,
     timeoutMs,
     signal: combinedSignal,
+    preSendSignal: cancelSignal,
+    onDispatch,
+    onDispatchReset,
   });
   if (!res.ok) {
     const txt = (await res.text().catch(() => '')).slice(0, 240);
@@ -210,9 +241,14 @@ export async function submitTurn(
   }
   if (!res.body) throw new Error('executeSubscription returned an empty response body.');
 
+  const parentRequestId = identifiers.parentRequestId || '';
+  const parentResponseId = identifiers.parentResponseId || '';
+  const provisionalResponseIds = new Set(parentResponseId ? [parentResponseId] : []);
   const state = {
     phase: '',
+    turnConversationId: '',
     conversationId: identifiers.conversationId || '',
+    rootRequestId: '',
     requestId: '',
     responseId: '',
     resumeToken: '',
@@ -223,24 +259,51 @@ export async function submitTurn(
     done: false,
   };
   let authErr = null;
+  let routedEmitted = false;
+  let resumeEmitted = false;
+  let routedTimer = null;
   const parser = createJsonObjectStreamParser();
 
   const applyObjects = objs => {
     for (const obj of objs) {
       const snap = extractFrameSnapshot(obj);
       if (snap.phase) state.phase = snap.phase;
-      if (snap.conversationId) state.conversationId = snap.conversationId;
-      if (snap.requestId) state.requestId = snap.requestId;
-      if (snap.responseId) state.responseId = snap.responseId;
-      if (snap.resumeToken) state.resumeToken = snap.resumeToken;
-      if (snap.text) state.text = snap.text;
-      if (snap.modelAttributionName) state.actualRaw.modelAttributionName = snap.modelAttributionName;
-      if (snap.resolvedModeCategory) state.actualRaw.resolvedModeCategory = snap.resolvedModeCategory;
-      if (snap.thinkingLevel) state.actualRaw.thinkingLevel = snap.thinkingLevel;
-      if (snap.blockingCard) {
-        state.blockingCard = snap.blockingCard;
-        state.done = true;
+      if (snap.conversationId) {
+        state.turnConversationId = snap.conversationId;
+        state.conversationId = snap.conversationId;
       }
+      if (snap.resumeToken) {
+        state.resumeToken = snap.resumeToken;
+        if (!resumeEmitted) {
+          resumeEmitted = true;
+          onResumeToken?.(snap.resumeToken);
+        }
+      }
+      const isNewReq = Boolean(snap.requestId && snap.requestId !== parentRequestId && state.turnConversationId);
+      if (isNewReq && !state.rootRequestId) {
+        state.rootRequestId = snap.requestId;
+        state.requestId = snap.requestId;
+      } else if (state.rootRequestId && snap.requestId && snap.requestId !== parentRequestId) {
+        state.requestId = snap.requestId;
+      }
+
+      if (!state.rootRequestId) {
+        if (snap.responseId) provisionalResponseIds.add(snap.responseId);
+      } else {
+        const isProvisionalResp = Boolean(snap.responseId && provisionalResponseIds.has(snap.responseId));
+        if (!isProvisionalResp) {
+          if (snap.responseId) state.responseId = snap.responseId;
+          if (snap.text) state.text = snap.text;
+          if (snap.modelAttributionName) state.actualRaw.modelAttributionName = snap.modelAttributionName;
+          if (snap.resolvedModeCategory) state.actualRaw.resolvedModeCategory = snap.resolvedModeCategory;
+          if (snap.thinkingLevel) state.actualRaw.thinkingLevel = snap.thinkingLevel;
+          if (snap.blockingCard) {
+            state.blockingCard = snap.blockingCard;
+            state.done = true;
+          }
+        }
+      }
+
       if (snap.errors.length) {
         state.errors.push(...snap.errors);
         for (const e of snap.errors) {
@@ -253,8 +316,19 @@ export async function submitTurn(
       }
       if (snap.phase === 'FAILED' || snap.phase === 'STOPPED') {
         state.done = true;
-      } else if (PROTO.terminalPhases.has(snap.phase) && state.text.trim()) {
+      } else if (PROTO.terminalPhases.has(snap.phase) && state.rootRequestId && state.text.trim()) {
         state.done = true;
+      }
+      if (!routedEmitted && state.turnConversationId && state.rootRequestId && state.phase !== 'FAILED') {
+        routedEmitted = true;
+        onRouted?.({
+          conversationId: state.turnConversationId,
+          rootRequestId: state.rootRequestId,
+          requestId: state.requestId || state.rootRequestId,
+          responseId: state.responseId,
+          resumeToken: state.resumeToken,
+          clientTurnId: turnId,
+        });
       }
     }
   };
@@ -263,9 +337,9 @@ export async function submitTurn(
     aborted,
     done: aborted ? false : state.done,
     phase: state.phase,
-    conversationId: state.conversationId,
-    rootRequestId: state.requestId,
-    requestId: state.requestId,
+    conversationId: state.turnConversationId || state.conversationId,
+    rootRequestId: state.rootRequestId,
+    requestId: state.requestId || state.rootRequestId,
     responseId: state.responseId,
     resumeToken: state.resumeToken,
     clientTurnId: turnId,
@@ -285,23 +359,31 @@ export async function submitTurn(
       }
       applyObjects(parser.push(value));
       // Finish the current chunk before aborting so co-located errors/fast completions are never missed.
-      if (authErr || state.done || (state.conversationId && state.requestId)) {
+      const routed = Boolean(state.turnConversationId && state.rootRequestId);
+      if (authErr || state.done || (routed && (state.resumeToken || resumeTokenWaitMs <= 0))) {
         subAbort.abort('routed');
         break;
+      }
+      if (routed && !routedTimer && resumeTokenWaitMs > 0) {
+        routedTimer = setTimeout(() => subAbort.abort('routed'), resumeTokenWaitMs);
+        routedTimer.unref?.();
       }
     }
   } catch (err) {
     if (!subAbort.signal.aborted) {
-      if (signal?.aborted) return buildResult(true);
-      throw err;
+      if (signal?.aborted || cancelSignal?.aborted) return buildResult(true);
+      // Preserve authErr over subsequent stream read errors; once routed, hand transient resets off to pollTurn.
+      if (!authErr && !(state.turnConversationId && state.rootRequestId)) throw err;
     }
   } finally {
+    clearTimeout(routedTimer);
     try { await reader.cancel(); } catch { /* ignore */ }
   }
 
+  if (state.phase === 'STOPPED') return buildResult(false);
   if (authErr) throw authErr;
-  if (signal?.aborted) return buildResult(true);
-  if (!state.done && (!state.conversationId || !state.requestId)) {
+  if (signal?.aborted || cancelSignal?.aborted) return buildResult(true);
+  if (!state.done && (!state.turnConversationId || !state.rootRequestId)) {
     throw new Error('executeSubscription ended before routing (missing conversationId or requestId).');
   }
 
@@ -324,7 +406,7 @@ export async function stopTurn(auth, resumeToken, { origin = PROTO.origin, timeo
   }
   const raw = await res.json().catch(() => null);
   const list = Array.isArray(raw) ? raw : [raw];
-  return { stopped: list.some(x => Boolean(x?.data?.stopGeneration?.stopped)), status: res.status };
+  return { stopped: list.some(x => x?.data?.stopGeneration?.stopped === true), status: res.status };
 }
 
 export async function pollTurn(
@@ -536,8 +618,10 @@ export async function executeTurn(auth, params, callbacks = {}) {
     takeover = false,
     timeoutMs = 7_200_000,
     graceMs = 30_000,
+    resumeTokenWaitMs = 1500,
     pollIntervalMs,
     signal,
+    cancelSignal,
     origin = PROTO.origin,
     locale = auth?.locale || 'en-US',
     timezone,
@@ -560,21 +644,34 @@ export async function executeTurn(auth, params, callbacks = {}) {
       identifiers,
       attachments,
       timeoutMs: Math.min(30_000, Math.max(1000, deadline - Date.now())),
+      resumeTokenWaitMs,
       signal,
+      cancelSignal,
       origin,
       locale,
       timezone,
+      onDispatch: callbacks.onDispatch,
+      onDispatchReset: callbacks.onDispatchReset,
+      onResumeToken: tok => {
+        coords.resumeToken = tok;
+        callbacks.onResumeToken?.(tok);
+      },
+      onRouted: routedCoords => {
+        coords = { ...coords, ...routedCoords };
+        callbacks.onRouted?.(coords);
+      },
     });
+    if (sub.resumeToken) coords.resumeToken = sub.resumeToken;
     if (sub.conversationId && sub.rootRequestId) {
       coords = {
+        ...coords,
         conversationId: sub.conversationId,
         rootRequestId: sub.rootRequestId,
-        requestId: sub.requestId,
-        responseId: sub.responseId,
-        resumeToken: sub.resumeToken,
-        clientTurnId: sub.clientTurnId,
+        requestId: sub.requestId || sub.rootRequestId,
+        responseId: sub.responseId || coords.responseId,
+        resumeToken: sub.resumeToken || coords.resumeToken,
+        clientTurnId: sub.clientTurnId || coords.clientTurnId,
       };
-      callbacks.onRouted?.(coords);
     }
     if (sub.aborted || sub.done) return sub;
   }

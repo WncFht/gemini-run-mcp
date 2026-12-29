@@ -26,6 +26,7 @@ import {
   buildAgentPageUrl,
   buildRpcEndpoints,
   normalizeRpcPrefix,
+  parseValidXsrfToken,
 } from './protocol.mjs';
 
 const GOOGLE_COOKIE_WHITELIST = new Set([
@@ -143,12 +144,12 @@ function parseWizGlobalData(html) {
   throw new Error('Unterminated window.WIZ_global_data JSON.');
 }
 
-async function fetchModels(cookie, { bl, fSid, snlm0e, rpcPrefix, authuser, origin, timeoutMs }) {
+async function fetchModels(cookie, { bl, fSid, snlm0e, rpcPrefix, authuser, origin, timeoutMs, signal }) {
   const { res, entries } = await batchexecutePost(
     'otAQ7b',
     '[]',
     { cookie, bl, fSid, snlm0e, rpcPrefix, authuser },
-    { origin, timeoutMs },
+    { origin, timeoutMs, signal },
   );
   if (!res.ok) return [];
   const models = [];
@@ -184,16 +185,17 @@ async function fetchModels(cookie, { bl, fSid, snlm0e, rpcPrefix, authuser, orig
 
 export async function bootstrapFromAgent(
   cookie,
-  { authuser = '0', timeoutMs = 25000, origin = PROTO.origin } = {},
+  { authuser = '0', timeoutMs = 25000, origin = PROTO.origin, signal } = {},
 ) {
   const cleanCookie = String(cookie || '').trim().replace(/^cookie:\s*/i, '');
   const effOrigin = String(origin || PROTO.origin).replace(/\/+$/, '');
   const expectedHost = new URL(effOrigin).host.toLowerCase();
   const pageUrl = buildAgentPageUrl(authuser, '/agent', effOrigin);
+  const reqSignal = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
   const res = await fetch(pageUrl, {
     headers: { Cookie: cleanCookie, 'User-Agent': PROTO.userAgent },
     redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: reqSignal(),
   });
   const finalHost = new URL(res.url || pageUrl).host.toLowerCase();
   if (finalHost && finalHost !== expectedHost) {
@@ -219,26 +221,29 @@ export async function bootstrapFromAgent(
   const { xsrfUrl } = buildRpcEndpoints(rpcPrefix, effOrigin);
   let xsrfValid = false;
   let graphqlXsrf = '';
-  try {
-    const xr = await fetch(xsrfUrl, {
-      headers: { Accept: 'text/plain', Cookie: cleanCookie, 'User-Agent': PROTO.userAgent },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const tok = (await xr.text()).trim();
-    if (xr.status === 200 && tok && !tok.startsWith('<') && !/[\r\n]/.test(tok) && tok.length <= 512) {
-      xsrfValid = true;
-      graphqlXsrf = tok;
-    }
-  } catch {
-    xsrfValid = false;
+  const xr = await fetch(xsrfUrl, {
+    headers: { Accept: 'text/plain', Cookie: cleanCookie, 'User-Agent': PROTO.userAgent },
+    signal: reqSignal(),
+  });
+  if (xr.status === 401 || xr.status === 403) {
+    try { await xr.body?.cancel(); } catch { /* ignore */ }
+  } else if (xr.status !== 200) {
+    try { await xr.body?.cancel(); } catch { /* ignore */ }
+    throw new Error(`GET ${xsrfUrl} failed with HTTP ${xr.status}.`);
+  } else {
+    graphqlXsrf = parseValidXsrfToken(await xr.text(), xr.headers.get('content-type') || '');
+    xsrfValid = Boolean(graphqlXsrf);
   }
 
   // Expired cookies can still return HTTP 200 anonymous /agent HTML with 1 Auto model.
   const loggedIn = Boolean(snlm0e && (email || gaiaId) && xsrfValid);
   const models = loggedIn
     ? await fetchModels(cleanCookie, {
-        bl, fSid, snlm0e, rpcPrefix, authuser: resolvedAuthuser, origin: effOrigin, timeoutMs,
-      }).catch(() => [])
+        bl, fSid, snlm0e, rpcPrefix, authuser: resolvedAuthuser, origin: effOrigin, timeoutMs, signal,
+      }).catch(err => {
+        if (signal?.aborted) throw err;
+        return [];
+      })
     : [];
 
   return {
@@ -563,9 +568,12 @@ export function extractBrowserCookies({ browser = '', profile = '' } = {}) {
 
 export async function probeAuthusers(
   cookie,
-  { maxSlots = 10, origin = PROTO.origin, timeoutMs = 20000, bootstrapFn = bootstrapFromAgent } = {},
+  { maxSlots = 10, origin = PROTO.origin, timeoutMs = 20000, bootstrapFn = bootstrapFromAgent, signal } = {},
 ) {
-  const first = await bootstrapFn(cookie, { authuser: '0', origin, timeoutMs }).catch(() => null);
+  const first = await bootstrapFn(cookie, { authuser: '0', origin, timeoutMs, signal }).catch(err => {
+    if (signal?.aborted) throw err;
+    return null;
+  });
   if (!first || first.authStatus !== 'ok') return [];
   const found = [first];
   const seenAu = new Set([first.authuser]);
@@ -574,10 +582,14 @@ export async function probeAuthusers(
 
   const limit = Math.max(1, Math.min(maxSlots, 20));
   for (let start = 1; start < limit; start += 4) {
+    if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
     const batch = [];
     for (let i = start; i < Math.min(limit, start + 4); i++) batch.push(String(i));
     const settled = await Promise.all(
-      batch.map(au => bootstrapFn(cookie, { authuser: au, origin, timeoutMs }).catch(() => null)),
+      batch.map(au => bootstrapFn(cookie, { authuser: au, origin, timeoutMs, signal }).catch(err => {
+        if (signal?.aborted) throw err;
+        return null;
+      })),
     );
     let hitBoundary = false;
     for (const rec of settled) {
@@ -597,16 +609,16 @@ export async function probeAuthusers(
   return found;
 }
 
-async function bootstrapWithEmailPin(cookie, disk, bootstrapFn) {
+async function bootstrapWithEmailPin(cookie, disk, bootstrapFn, { signal } = {}) {
   const targetAu = disk?.authuser || '0';
-  const primary = await bootstrapFn(cookie, { authuser: targetAu });
+  const primary = await bootstrapFn(cookie, { authuser: targetAu, signal });
   const wantEmail = String(disk?.email || '').trim().toLowerCase();
   if (primary.authStatus === 'ok' && (!wantEmail || primary.email.toLowerCase() === wantEmail)) {
     return primary;
   }
   // If Google multi-login slot order shifted in Chrome, re-locate the pinned email across /u/0..9.
   if (wantEmail) {
-    const accounts = await probeAuthusers(cookie, { maxSlots: 10, bootstrapFn });
+    const accounts = await probeAuthusers(cookie, { maxSlots: 10, bootstrapFn, signal });
     const matched = accounts.find(a => a.email.toLowerCase() === wantEmail);
     if (matched) return matched;
   }
@@ -623,19 +635,29 @@ export async function refreshAuthSingleflight(
     minCooldownMs = 10_000,
     harvestFn = null,
     bootstrapFn = bootstrapFromAgent,
+    signal,
   } = {},
 ) {
+  const checkAborted = () => {
+    if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+  };
+  checkAborted();
   const p = authPaths(dataDir);
   mkdirSync(p.dataDir, { recursive: true, mode: 0o700 });
   const deadline = Date.now() + timeoutMs;
   let unlock = acquireFileLock(p.refreshLock);
-  while (!unlock && Date.now() < deadline) {
+  while (!unlock && Date.now() < deadline && !signal?.aborted) {
     await sleep(150);
     unlock = acquireFileLock(p.refreshLock);
+  }
+  if (signal?.aborted) {
+    unlock?.();
+    checkAborted();
   }
   if (!unlock) return { refreshed: false, reason: 'lock_timeout', auth: readAuth(dataDir) };
 
   try {
+    checkAborted();
     const disk = readAuth(dataDir);
     if (prevUpdatedAt > 0 && disk?.authStatus === 'ok' && disk.updatedAt > prevUpdatedAt) {
       return { refreshed: true, reused: true, auth: disk };
@@ -645,12 +667,13 @@ export async function refreshAuthSingleflight(
       return { refreshed: false, reason: 'cooldown', auth: disk };
     }
     if (!autoRefresh) return { refreshed: false, reason: 'disabled', auth: disk };
+    checkAborted();
     writeFileSync(p.refreshMeta, String(Date.now()), { mode: 0o600 });
 
     let cookie;
     let source = disk?.source || null;
     if (harvestFn) {
-      cookie = await harvestFn(p.dataDir);
+      cookie = await harvestFn(p.dataDir, { signal });
     } else {
       const extracted = extractBrowserCookies({
         browser: disk?.source?.browser || browser,
@@ -659,13 +682,19 @@ export async function refreshAuthSingleflight(
       cookie = extracted.cookie;
       source = { browser: extracted.browser, profile: extracted.profile };
     }
-    const next = await bootstrapWithEmailPin(cookie, disk, bootstrapFn);
+    checkAborted();
+    const next = await bootstrapWithEmailPin(cookie, disk, bootstrapFn, { signal });
+    checkAborted();
+    const wantEmail = String(disk?.email || '').trim().toLowerCase();
     if (next.authStatus === 'ok') {
+      if (wantEmail && next.email && next.email.toLowerCase() !== wantEmail) {
+        return { refreshed: false, reason: 'email_mismatch', auth: disk };
+      }
       const saved = { ...next, ...(source ? { source } : {}) };
       writeAuth(dataDir, saved);
       return { refreshed: true, reused: false, auth: saved };
     }
-    if (disk) writeAuth(dataDir, { ...disk, authStatus: 'expired' });
+    if (disk && !signal?.aborted) writeAuth(dataDir, { ...disk, authStatus: 'expired' });
     return { refreshed: false, reason: 'expired', auth: next };
   } finally {
     unlock();
