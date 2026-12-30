@@ -562,6 +562,195 @@ test('protocol: parseHnvqhbResponse auth expiry, no false positive on ServiceLog
   );
 });
 
+test('protocol: frontier-turn subcards, attachment/null continuations, client image-only follow-up, HANDED_OFF non-terminal', async () => {
+  // 1) Root turn with literal sc[2]===null placeholder subcard + completed continuation (14543 chars) -> hasOpenSubcards===false (rss-08).
+  const nullSubItem = [];
+  nullSubItem[12] = [];
+  nullSubItem[12][10] = [['placeholder', 'c_null', null]];
+  const rootWithNullSc = makeHnvqhbTurn({
+    conversationId: 'c_rss08',
+    requestId: 'r_root',
+    responseId: 'rc_root',
+    text: '正在调研...',
+    completeFlag: true,
+    candStatus: 2,
+  });
+  rootWithNullSc[3][4] = [nullSubItem];
+  const doneCont = makeHnvqhbTurn({
+    conversationId: 'c_rss08',
+    requestId: 'r_done',
+    responseId: 'rc_done',
+    parentRequestId: 'r_root',
+    userPrompts: [],
+    text: 'x'.repeat(14543),
+    completeFlag: true,
+    candStatus: 2,
+  });
+  const rss08 = parseHnvqhbResponse(makeBatchexecute('hNvQHb', [[doneCont, rootWithNullSc]]), { rootReqId: 'r_root' }).turn;
+  assert.equal(rss08.requestId, 'r_done');
+  assert.equal(rss08.text.length, 14543);
+  assert.equal(rss08.hasSubcards, true);
+  assert.equal(rss08.curHasSubcards, false);
+  assert.equal(rss08.hasOpenSubcards, false);
+
+  // 2) Root turn with BLOCKED subcard + continuation turn (cur.subcards=[]) -> hasBlocked===false.
+  const rootBlocked = makeHnvqhbTurn({
+    conversationId: 'c_blk_hist',
+    requestId: 'r_root',
+    text: '等待确认',
+    completeFlag: true,
+    candStatus: 2,
+    subcards: [{ cid: 'c_s_blk', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+  });
+  const contClean = makeHnvqhbTurn({
+    conversationId: 'c_blk_hist',
+    requestId: 'r_cont',
+    parentRequestId: 'r_root',
+    userPrompts: [],
+    text: 'continued-ok',
+    completeFlag: true,
+    candStatus: 2,
+  });
+  const unblocked = parseHnvqhbResponse(makeBatchexecute('hNvQHb', [[contClean, rootBlocked]]), { rootReqId: 'r_root' }).turn;
+  assert.equal(unblocked.requestId, 'r_cont');
+  assert.equal(unblocked.hasBlocked, false);
+
+  // 3) System continuation carrying attachments in t[2][0][4] without t[15] (atlas-judge-10), plus t[2]=null and t[2]=[].
+  const rootAtlas = makeHnvqhbTurn({ conversationId: 'c_atlas', requestId: 'r_root', text: 'start', timestamp: [100, 0] });
+  const attachCont = makeHnvqhbTurn({
+    conversationId: 'c_atlas',
+    requestId: 'r_attach',
+    parentRequestId: 'r_root',
+    text: 'atlas-final',
+    timestamp: [110, 0],
+  });
+  attachCont[2] = [[null, null, null, null, [[null, 3, 'context-bundle.txt']]]];
+  const nullT2Cont = makeHnvqhbTurn({
+    conversationId: 'c_atlas',
+    requestId: 'r_null_t2',
+    parentRequestId: 'r_attach',
+    text: 'after-null',
+    timestamp: [120, 0],
+  });
+  nullT2Cont[2] = null;
+  const emptyT2Cont = makeHnvqhbTurn({
+    conversationId: 'c_atlas',
+    requestId: 'r_empty_t2',
+    parentRequestId: 'r_null_t2',
+    text: 'after-empty',
+    timestamp: [130, 0],
+  });
+  emptyT2Cont[2] = [];
+  // Client image-only follow-up carries UUID t[15] and MUST stop the continuation walk.
+  const imgFollowUp = makeHnvqhbTurn({
+    conversationId: 'c_atlas',
+    requestId: 'r_user_img',
+    parentRequestId: 'r_empty_t2',
+    clientTurnId: '11111111-2222-3333-4444-555555555555',
+    text: 'user-image-reply',
+    timestamp: [140, 0],
+  });
+  imgFollowUp[2] = [[null, null, null, null, [['img-ref']]]];
+  const atlas = parseHnvqhbResponse(
+    makeBatchexecute('hNvQHb', [[imgFollowUp, emptyT2Cont, nullT2Cont, attachCont, rootAtlas]]),
+    { rootReqId: 'r_root' },
+  ).turn;
+  assert.equal(atlas.requestId, 'r_empty_t2');
+  assert.equal(atlas.text, 'after-empty');
+
+  const attachOnly = parseHnvqhbResponse(
+    makeBatchexecute('hNvQHb', [[attachCont, rootAtlas]]),
+    { rootReqId: 'r_root' },
+  ).turn;
+  assert.equal(attachOnly.requestId, 'r_attach');
+  assert.equal(attachOnly.text, 'atlas-final');
+
+  // 4) HANDED_OFF phase with intro text is NOT terminal in submitTurn; executeTurn delegates to pollTurn.
+  let pollCalls = 0;
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url.includes('/executeSubscription')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{
+          data: {
+            generate: {
+              phase: 'HANDED_OFF',
+              conversationId: 'c_handoff',
+              requestId: 'r_handoff',
+              resumeToken: 'rt_handoff',
+              turn: {
+                response: {
+                  selectedResponseId: 'rc_handoff',
+                  modelResponses: [{ responseId: 'rc_handoff', markdownResponse: '已移交后台子代理处理...' }],
+                },
+              },
+            },
+          },
+        }]));
+        return;
+      }
+      if (req.url.includes('/batchexecute')) {
+        pollCalls++;
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        if (pollCalls === 1) {
+          // No subcards mounted yet right after HANDED_OFF: must wait graceMs instead of returning intro text!
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_handoff',
+              requestId: 'r_handoff',
+              responseId: 'rc_handoff',
+              text: '已移交后台子代理处理...',
+              completeFlag: true,
+              candStatus: 2,
+            }),
+          ]]));
+          return;
+        }
+        res.end(makeBatchexecute('hNvQHb', [[
+          makeHnvqhbTurn({
+            conversationId: 'c_handoff',
+            requestId: 'r_handoff_done',
+            responseId: 'rc_handoff_done',
+            parentRequestId: 'r_handoff',
+            userPrompts: [],
+            text: '后台子代理最终报告',
+            completeFlag: true,
+            candStatus: 2,
+          }),
+          makeHnvqhbTurn({
+            conversationId: 'c_handoff',
+            requestId: 'r_handoff',
+            responseId: 'rc_handoff',
+            text: '已移交后台子代理处理...',
+            completeFlag: true,
+            candStatus: 2,
+          }),
+        ]]));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  const addr = await listen(srv);
+  const origin = `http://127.0.0.1:${addr.port}`;
+  const auth = { cookie: '__Secure-1PSID=ok', authuser: '0', bl: 'boq', graphqlXsrf: 'xsrf-1' };
+  try {
+    const sub = await submitTurn(auth, { prompt: 'deep research', origin, resumeTokenWaitMs: 0 });
+    assert.equal(sub.done, false);
+    assert.equal(sub.phase, 'HANDED_OFF');
+    assert.equal(pollCalls, 0);
+
+    const full = await executeTurn(auth, { prompt: 'deep research', origin, resumeTokenWaitMs: 0, graceMs: 500, pollIntervalMs: 25 });
+    assert.equal(full.done, true);
+    assert.equal(full.requestId, 'r_handoff_done');
+    assert.equal(full.text, '后台子代理最终报告');
+    assert.equal(pollCalls, 2);
+  } finally {
+    await closeServer(srv);
+  }
+});
+
 // =============================================================================
 // 2. auth.mjs
 // =============================================================================
@@ -1832,6 +2021,7 @@ test('invariants: protocol/auth transient error classification, strict anchor ma
     /user-aborted/,
   );
   assert.equal(readAuth(dir).authStatus, 'ok', 'abort must never overwrite authStatus to expired');
+  assert.equal(existsSync(join(dir, 'auth.refresh.meta')), false, 'abort must never write refreshMeta cooldown marker');
 });
 
 test('invariants: transport provisional echo isolation, co-located routing+authErr, post-route reset, strict stopTurn, stopped+openSubcards', async () => {
@@ -2321,4 +2511,522 @@ test('auth sync: canonicalCookie, parseSyncTarget, portableAuthPayload, partial 
   assert.equal(reloaded.auth.cookie, 'SID=new');
   assert.equal(harvested, 0);
   assert.equal(existsSync(join(remoteDir, 'auth.refresh.meta')), false);
+});
+
+test('transport: turnAdvanced resets lastText/backoff, pollTurn survives 3 rotations, routed auth err avoids double-POST, 403 halts', async () => {
+  const intro178 = '开'.repeat(178);
+  let mode = '';
+  let polls = 0;
+  let submits = 0;
+  const pollTimes = [];
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      if (req.url.includes('/executeSubscription')) {
+        submits++;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([
+          { data: { generate: { conversationId: 'c_dup', requestId: 'r_dup', resumeToken: 'rt_dup', phase: 'ROUTED' } } },
+          { errors: [{ code: 1061, message: 'rotated mid-chunk' }] },
+        ]));
+        return;
+      }
+      if (req.url.includes('/batchexecute')) {
+        polls++;
+        pollTimes.push(Date.now());
+        if (mode === 'turn-advance') {
+          if (polls === 1) {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: 'c_adv', requestId: 'r_root', text: intro178, completeFlag: false, candStatus: 1 }),
+            ]]));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ conversationId: 'c_adv', requestId: 'r_2738', parentRequestId: 'r_root', userPrompts: [], text: '', completeFlag: true, candStatus: 2 }),
+            makeHnvqhbTurn({ conversationId: 'c_adv', requestId: 'r_root', text: intro178, completeFlag: true, candStatus: 2 }),
+          ]]));
+          return;
+        }
+        if (mode === 'rotations') {
+          const cookie = req.headers.cookie || '';
+          if (cookie.includes('tok=v0')) {
+            res.writeHead(401).end('expired-v0');
+            return;
+          }
+          if (cookie.includes('tok=v1')) {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end(makeWrbError('hNvQHb', [1061]));
+            return;
+          }
+          if (cookie.includes('tok=v2')) {
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<html>Sign in</html>');
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ conversationId: 'c_rot', requestId: 'r_rot', responseId: 'rc_rot', text: 'survived-3-rotations', completeFlag: true, candStatus: 2 }),
+          ]]));
+          return;
+        }
+        if (mode === 'routed-auth') {
+          const cookie = req.headers.cookie || '';
+          if (!cookie.includes('tok=fresh')) {
+            res.writeHead(401).end('stale');
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ conversationId: 'c_dup', requestId: 'r_dup', responseId: 'rc_dup', text: 'polled-without-repost', completeFlag: true, candStatus: 2 }),
+          ]]));
+          return;
+        }
+        if (mode === 'perm-403') {
+          res.writeHead(403).end('PERMISSION_DENIED');
+          return;
+        }
+      }
+      res.writeHead(404).end();
+    });
+  });
+  const addr = await listen(srv);
+  const origin = `http://127.0.0.1:${addr.port}`;
+  try {
+    // 1) turnAdvanced resets lastText to '' and resets backoff from 4000ms back to minBackoff (2000ms).
+    mode = 'turn-advance'; polls = 0; pollTimes.length = 0;
+    const adv = await pollTurn(
+      { cookie: 'tok=ok', authuser: '0' },
+      { conversationId: 'c_adv', rootRequestId: 'r_root', origin, timeoutMs: 10_000, graceMs: 50 },
+    );
+    assert.equal(adv.done, true);
+    assert.equal(adv.emptyResponse, true);
+    assert.equal(adv.requestId, 'r_2738');
+    assert.equal(adv.text, '');
+    assert.equal(polls, 3);
+    assert.ok(pollTimes[2] - pollTimes[1] < 3200, `expected backoff reset near 2000ms, got ${pollTimes[2] - pollTimes[1]}ms`);
+
+    // 2) pollTurn survives 3 consecutive AuthExpiredErrors via callWithAuth.
+    mode = 'rotations'; polls = 0;
+    let ver = 0;
+    let recoveries = 0;
+    const rotSource = {
+      get: () => ({ cookie: `tok=v${ver}`, authuser: '0' }),
+      recover: async () => {
+        recoveries++;
+        ver++;
+        return { cookie: `tok=v${ver}`, authuser: '0' };
+      },
+    };
+    const rot = await pollTurn(rotSource, { conversationId: 'c_rot', rootRequestId: 'r_rot', origin, pollIntervalMs: 10 });
+    assert.equal(rot.done, true);
+    assert.equal(rot.text, 'survived-3-rotations');
+    assert.equal(recoveries, 3);
+    assert.equal(polls, 4);
+
+    // 3) executeTurn: co-located routing + AuthExpiredError recovers and slides into pollTurn with exactly 1 POST.
+    mode = 'routed-auth'; submits = 0; polls = 0;
+    let cur = { cookie: 'tok=stale', authuser: '0', graphqlXsrf: 'x1' };
+    const dupSource = {
+      get: () => cur,
+      recover: async () => {
+        cur = { cookie: 'tok=fresh', authuser: '0', graphqlXsrf: 'x2' };
+        return cur;
+      },
+    };
+    const noDup = await executeTurn(dupSource, { prompt: 'once', origin, pollIntervalMs: 10 });
+    assert.equal(noDup.done, true);
+    assert.equal(noDup.text, 'polled-without-repost');
+    assert.equal(submits, 1);
+    assert.equal(polls, 1);
+
+    // 4) Permanent 403 halts strictly (no infinite loop) both when recover returns null and when it retries once.
+    mode = 'perm-403'; polls = 0;
+    let retryOnce = false;
+    const deadSource = {
+      get: () => ({ cookie: 'tok=dead', authuser: '0' }),
+      recover: async () => {
+        if (!retryOnce) { retryOnce = true; return { cookie: 'tok=still-dead', authuser: '0' }; }
+        return null;
+      },
+    };
+    await assert.rejects(
+      () => pollTurn(deadSource, { conversationId: 'c_403', rootRequestId: 'r_403', origin, pollIntervalMs: 10 }),
+      AuthExpiredError,
+    );
+    assert.equal(polls, 2);
+  } finally {
+    await closeServer(srv);
+  }
+});
+
+test('review regressions: stopTurn HTTP-200 auth errors, same-cookie cross-RPC recovery, oscillation guard, stale replica monotonicity', async () => {
+  let mode = '';
+  let polls = 0;
+  let stopCalls = 0;
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      const cookie = req.headers.cookie || '';
+      if (req.url.includes('/executeQuery')) {
+        stopCalls++;
+        if (mode === 'stop-gql-1061' && cookie.includes('tok=stale')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{ errors: [{ code: 1061, message: 'session expired' }] }]));
+          return;
+        }
+        if (mode === 'stop-html' && cookie.includes('tok=stale')) {
+          res.writeHead(200, { 'content-type': 'text/html' });
+          res.end('<html>Sign in</html>');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{ data: { stopGeneration: { stopped: true } } }]));
+        return;
+      }
+      if (req.url.includes('/batchexecute')) {
+        polls++;
+        if (mode === 'same-cookie') {
+          if (polls % 2 === 1) {
+            res.writeHead(401).end('stale-snlm0e');
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ conversationId: 'c_same', requestId: 'r_same', text: `ok-${polls}`, completeFlag: true, candStatus: 2 }),
+          ]]));
+          return;
+        }
+        if (mode === 'oscillate') {
+          res.writeHead(401).end('nope');
+          return;
+        }
+        if (mode === 'stale-replica') {
+          if (polls === 1) {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: 'c_rep', requestId: 'r_c1', parentRequestId: 'r_root', userPrompts: [], text: 'child-progress', completeFlag: false, candStatus: 1 }),
+              makeHnvqhbTurn({ conversationId: 'c_rep', requestId: 'r_root', text: 'root-intro', completeFlag: true, candStatus: 2 }),
+            ]]));
+            return;
+          }
+          if (polls === 2) {
+            // Lagging replica temporarily drops r_c1 and only returns r_root (terminal with intro text).
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: 'c_rep', requestId: 'r_root', text: 'root-intro', completeFlag: true, candStatus: 2 }),
+            ]]));
+            return;
+          }
+          if (polls === 3) {
+            // Transient empty text on r_c1 must preserve lastText via onProgress.
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: 'c_rep', requestId: 'r_c1', parentRequestId: 'r_root', userPrompts: [], text: '', completeFlag: false, candStatus: 1 }),
+              makeHnvqhbTurn({ conversationId: 'c_rep', requestId: 'r_root', text: 'root-intro', completeFlag: true, candStatus: 2 }),
+            ]]));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ conversationId: 'c_rep', requestId: 'r_c1', parentRequestId: 'r_root', userPrompts: [], text: 'child-final', completeFlag: true, candStatus: 2 }),
+            makeHnvqhbTurn({ conversationId: 'c_rep', requestId: 'r_root', text: 'root-intro', completeFlag: true, candStatus: 2 }),
+          ]]));
+          return;
+        }
+      }
+      res.writeHead(404).end();
+    });
+  });
+  const addr = await listen(srv);
+  const origin = `http://127.0.0.1:${addr.port}`;
+  try {
+    // 1) stopTurn recovers from both HTTP 200 GraphQL 1061 and HTTP 200 HTML login page.
+    for (const m of ['stop-gql-1061', 'stop-html']) {
+      mode = m; stopCalls = 0;
+      let cur = { cookie: 'tok=stale', authuser: '0', graphqlXsrf: 'x1' };
+      const src = {
+        get: () => cur,
+        recover: async () => { cur = { cookie: 'tok=fresh', authuser: '0', graphqlXsrf: 'x2' }; return cur; },
+      };
+      const st = await stopTurn(src, 'rt_1', { origin });
+      assert.equal(st.stopped, true);
+      assert.equal(stopCalls, 2);
+    }
+
+    // 2) Same cookie recovers across two separate RPC calls (no global deadFps poisoning).
+    mode = 'same-cookie'; polls = 0;
+    let ver = 1;
+    const sameSrc = {
+      get: () => ({ cookie: 'tok=same', authuser: '0', updatedAt: ver }),
+      recover: async () => ({ cookie: 'tok=same', authuser: '0', updatedAt: ++ver }),
+    };
+    const r1 = await pollTurn(sameSrc, { conversationId: 'c_same', rootRequestId: 'r_same', origin, pollIntervalMs: 10 });
+    const r2 = await pollTurn(sameSrc, { conversationId: 'c_same', rootRequestId: 'r_same', origin, pollIntervalMs: 10 });
+    assert.equal(r1.text, 'ok-2');
+    assert.equal(r2.text, 'ok-4');
+
+    // 3) Oscillation A -> B -> A halts strictly in callWithAuth.
+    mode = 'oscillate'; polls = 0;
+    const seq = [
+      { cookie: 'tok=A', authuser: '0', updatedAt: 1 },
+      { cookie: 'tok=B', authuser: '0', updatedAt: 2 },
+      { cookie: 'tok=A', authuser: '0', updatedAt: 3 },
+    ];
+    let idx = 0;
+    const oscSrc = { get: () => seq[0], recover: async () => seq[++idx] || null };
+    await assert.rejects(
+      () => pollTurn(oscSrc, { conversationId: 'c_osc', rootRequestId: 'r_osc', origin, pollIntervalMs: 10 }),
+      AuthExpiredError,
+    );
+    assert.equal(polls, 2);
+
+    // 4) Stale replica reverting r_c1 -> r_root is ignored; transient empty on r_c1 keeps lastText in onProgress.
+    mode = 'stale-replica'; polls = 0;
+    const progress = [];
+    const rep = await pollTurn(
+      { cookie: 'tok=ok', authuser: '0' },
+      { conversationId: 'c_rep', rootRequestId: 'r_root', origin, pollIntervalMs: 10 },
+      { onProgress: p => progress.push(p) },
+    );
+    assert.equal(rep.done, true);
+    assert.equal(rep.requestId, 'r_c1');
+    assert.equal(rep.text, 'child-final');
+    assert.deepEqual(progress.map(p => p.textPreview), ['child-progress', 'child-progress', 'child-final']);
+  } finally {
+    await closeServer(srv);
+  }
+});
+
+test('auth import: updatedAt increases monotonically beyond existing auth.json', async () => {
+  const dir = mkdtempSync(join(tmp, 'auth-import-'));
+  const futureTs = Date.now() + 60_000;
+  writeAuth(dir, { cookie: 'old=1', authStatus: 'ok', updatedAt: futureTs, authuser: '0' });
+  const cookieFile = join(dir, 'cookie.txt');
+  writeFileSync(cookieFile, '__Secure-1PSID=imp; SAPISID=sap');
+  const wiz = JSON.stringify({ cfb2h: 'boq', FdrFJe: '1', SNlM0e: 'snlm', oPEP7c: 'imp@example.com', S06Grb: '9', QrtxK: '0' });
+  const srv = https.createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
+    if (req.url.includes('/graphql/xsrfToken')) {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('xsrf-imp');
+      return;
+    }
+    if (req.url.includes('/data/batchexecute')) {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end(makeBatchexecute('otAQ7b', []));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' }).end(`<html><script>window.WIZ_global_data = ${wiz};</script></html>`);
+  });
+  const addr = await listen(srv);
+  const preload = join(tmp, 'import-preload.cjs');
+  writeFileSync(preload, `
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const raw = typeof input === 'string' ? input : input.url;
+      if (raw.startsWith('https://gemini.google.com/')) {
+        const u = new URL(raw);
+        const res = await origFetch(process.env.MOCK_HTTP_ORIGIN + u.pathname + u.search, init);
+        Object.defineProperty(res, 'url', { value: raw });
+        return res;
+      }
+      return origFetch(input, init);
+    };
+  `);
+  const impCfg = join(dir, 'config.json');
+  writeFileSync(impCfg, JSON.stringify({ dataDir: dir, autoRefresh: false }));
+  try {
+    const out = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--require', preload, join(selfDir, 'server.mjs'), 'auth', 'import', '--cookie', cookieFile], {
+        env: {
+          ...process.env,
+          GEMINI_MCP_DATA_DIR: dir,
+          GEMINI_MCP_CONFIG: impCfg,
+          MOCK_HTTP_ORIGIN: `https://127.0.0.1:${addr.port}`,
+          NODE_EXTRA_CA_CERTS: certs.caCert,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', d => { stdout += d; });
+      child.stderr.on('data', d => { stderr += d; });
+      child.on('error', reject);
+      child.on('close', code => resolve({ code, stdout, stderr }));
+    });
+    assert.equal(out.code, 0, out.stderr);
+    const saved = readAuth(dir);
+    assert.equal(saved.email, 'imp@example.com');
+    assert.equal(saved.updatedAt, futureTs + 1);
+  } finally {
+    await closeServer(srv);
+  }
+});
+
+test('server authSource: autoRefresh=false hot-swap mid-poll, expired-cookie cancel stopTurn, 403 halt, reconcile auth_expired', async () => {
+  const data = mkdtempSync(join(tmp, 'srv-auth-'));
+  const cfgPath = join(tmp, 'srv-auth-config.json');
+  writeFileSync(cfgPath, JSON.stringify({
+    dataDir: data,
+    maxConcurrent: 2,
+    defaultModel: 'neon',
+    defaultReasoningEffort: 'high',
+    autoRefresh: false,
+    cancelWaitMs: 2500,
+    timeoutMs: 30_000,
+    maxWaitMs: 30_000,
+  }));
+  const makeAuth = (cookie, updatedAt) => ({
+    email: 'auth@example.com',
+    gaiaId: '1',
+    authuser: '0',
+    cookie,
+    bl: 'boq_test',
+    apiKey: 'k',
+    graphqlXsrf: 'xsrf-srv',
+    uploadUrl: 'https://push.clients6.google.com/upload/',
+    models: [{ id: 'cccc3333dddd4444', displayName: 'Neon', modeCategory: 'MODE_CATEGORY_PRO', modeCategoryNum: 3 }],
+    updatedAt,
+    authStatus: 'ok',
+  });
+  let seqTs = Date.now();
+  writeAuth(data, makeAuth('__Secure-1PSID=v1; SAPISID=s', seqTs));
+
+  const counts = { polls: {}, stops: [] };
+  const srv = https.createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      const cookie = req.headers.cookie || '';
+      if (req.url.includes('/graphql/xsrfToken')) {
+        res.writeHead(200, { 'content-type': 'text/plain' }).end('xsrf-srv');
+        return;
+      }
+      if (req.url.includes('/executeQuery')) {
+        counts.stops.push(cookie);
+        if (cookie.includes('=v2')) {
+          writeAuth(data, makeAuth('__Secure-1PSID=v3; SAPISID=s', ++seqTs));
+          res.writeHead(401).end('expired-v2');
+          return;
+        }
+        const tok = JSON.parse(body || '{}')?.variables?.input?.resumeToken || '';
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{ data: { stopGeneration: { stopped: tok !== 'rt_unstopped' } } }]));
+        return;
+      }
+      if (req.url.includes('/executeSubscription')) {
+        const prompt = String(JSON.parse(body || '{}')?.variables?.input?.request?.query?.text || '');
+        const tag = prompt.includes('[HOT_POLL]') ? 'hot' : (prompt.includes('[STOP_ROT]') ? 'stop' : (prompt.includes('[HEALTHY]') ? 'healthy' : 'p403'));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('[' + JSON.stringify({
+          data: { generate: { conversationId: `c_${tag}`, requestId: `r_${tag}`, resumeToken: `rt_${tag}`, phase: 'ROUTED' } },
+        }) + ',');
+        return;
+      }
+      if (req.url.includes('/batchexecute')) {
+        const form = new URLSearchParams(body);
+        const convId = JSON.parse(JSON.parse(form.get('f.req'))[0][0][1])[0];
+        counts.polls[convId] = (counts.polls[convId] || 0) + 1;
+        if (convId === 'c_hot') {
+          if (cookie.includes('=v1')) {
+            writeAuth(data, makeAuth('__Secure-1PSID=v2; SAPISID=s', ++seqTs));
+            res.writeHead(401).end('expired-v1');
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ conversationId: 'c_hot', requestId: 'r_hot', responseId: 'rc_hot', text: 'hot-swapped-ok', completeFlag: true, candStatus: 2 }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_stop') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ conversationId: 'c_stop', requestId: 'r_stop', text: 'working', completeFlag: false, candStatus: 1 }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_healthy') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({ conversationId: 'c_healthy', requestId: 'r_healthy', text: 'healthy-after-403', completeFlag: true, candStatus: 2 }),
+          ]]));
+          return;
+        }
+        res.writeHead(403).end('PERMISSION_DENIED');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  const addr = await listen(srv);
+  const preload = join(tmp, 'mock-preload-auth.cjs');
+  writeFileSync(preload, `
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const raw = typeof input === 'string' ? input : input.url;
+      if (raw.startsWith('https://gemini.google.com/')) {
+        const u = new URL(raw);
+        return origFetch(process.env.MOCK_HTTP_ORIGIN + u.pathname + u.search, init);
+      }
+      return origFetch(input, init);
+    };
+  `);
+  const client = connectMcp({
+    env: {
+      ...process.env,
+      GEMINI_MCP_DATA_DIR: data,
+      GEMINI_MCP_CONFIG: cfgPath,
+      MOCK_HTTP_ORIGIN: `https://127.0.0.1:${addr.port}`,
+      NODE_EXTRA_CA_CERTS: certs.caCert,
+    },
+    nodeArgs: ['--require', preload],
+  });
+  try {
+    await client.rpc('initialize', { protocolVersion: '2025-11-25' });
+
+    // 1) Mid-poll atomic auth.json swap under autoRefresh=false hot-switches seamlessly via authSource.
+    const hot = await client.call('gemini_run', { cwd: ws, prompt: '[HOT_POLL]', waitMs: 5000 });
+    assert.equal(hot.status, 'completed');
+    assert.equal(hot.output, 'hot-swapped-ok');
+    assert.equal(counts.polls.c_hot, 2);
+
+    // 2) Cancel while in-memory auth is expired (v2 -> 401 -> atomic disk v3 -> retry stopTurn succeeds).
+    const stopRun = await client.call('gemini_run', { cwd: ws, prompt: '[STOP_ROT]', waitMs: 0 });
+    await until(() => readRunReadOnly(data, stopRun.sessionId, stopRun.runId)?.resumeToken === 'rt_stop', 'stopRun routed');
+    const cancelled = await client.call('gemini_cancel', { sessionIds: [stopRun.sessionId] });
+    assert.equal(cancelled.items[0].status, 'cancelled');
+    assert.equal(cancelled.items[0].cloudStopped, true);
+    assert.ok(counts.stops.some(c => c.includes('=v2')) && counts.stops.some(c => c.includes('=v3')));
+
+    // 3) Permanent 403 on hNvQHb halts immediately with errorCode=auth_expired without poisoning other sessions.
+    const p403 = await client.call('gemini_run', { cwd: ws, prompt: '[PERM_403]', waitMs: 5000 });
+    assert.equal(p403.status, 'failed');
+    assert.equal(p403.errorCode, 'auth_expired');
+    assert.equal(counts.polls.c_p403, 1);
+
+    const healthy = await client.call('gemini_run', { cwd: ws, prompt: '[HEALTHY]', waitMs: 5000 });
+    assert.equal(healthy.status, 'completed');
+    assert.equal(healthy.output, 'healthy-after-403');
+
+    // 4) reconcileCloudStop encountering permanent 403 surfaces auth_expired instead of pending-cloud-stop.
+    const stuck = { sessionId: 'g_3333000000000003', runId: 'run_3333000000000003' };
+    publish(data, stuck, 'failed', {
+      conversationId: 'c_reconcile_403',
+      rootRequestId: 'r_rec_403',
+      requestId: 'r_rec_403',
+      resumeToken: 'rt_unstopped',
+      cloudStopped: false,
+      resumable: true,
+      cwd: ws,
+      model: 'neon', modeCategoryNum: 3, thinkingNum: 2, reasoningEffort: 'high',
+      outputPath: join(data, 'outputs', stuck.runId + '.md'),
+      startedAt: Date.now() - 2000, finishedAt: Date.now() - 1000,
+    });
+    const recErr = await client.call('gemini_run', { cwd: ws, sessionId: stuck.sessionId, prompt: 'retry', waitMs: 0 });
+    assert.equal(recErr.code, 'auth_expired');
+  } finally {
+    await client.close();
+    await closeServer(srv);
+  }
 });

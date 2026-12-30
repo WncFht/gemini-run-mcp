@@ -4,7 +4,7 @@ import { Socket } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pushAuthToTargets, readAuth, refreshAuthSingleflight, runAuthCli } from './auth.mjs';
+import { authPaths, canonicalCookie, pushAuthToTargets, readAuth, refreshAuthSingleflight, runAuthCli } from './auth.mjs';
 import { prepareTurnContext } from './context.mjs';
 import { buildWebUrl, formatErrorCode, resolveModelAndEffort } from './protocol.mjs';
 import { cloudSessionPattern, isOwnerDead, isRouted, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
@@ -113,6 +113,7 @@ const errorResult = (code, error, details) => ({ ok: false, code, error, ...deta
 const workers = new Map();
 const listeners = new Set();
 let closing = false;
+const shutdownController = new AbortController();
 const wake = () => { for (const fn of listeners) fn(); };
 function tick(ms, signal) {
   return new Promise(resolve => {
@@ -127,10 +128,10 @@ function tick(ms, signal) {
 const inflightStops = new Map();
 const lastLockProbe = new Map();
 
-function stopCloudOnce(runId, auth, resumeToken, timeoutMs = Math.max(5000, c.cancelWaitMs), signal) {
-  if (!resumeToken || !auth?.cookie) return Promise.resolve(false);
+function stopCloudOnce(runId, resumeToken, timeoutMs = Math.max(5000, c.cancelWaitMs), signal = shutdownController.signal) {
+  if (!resumeToken) return Promise.resolve(false);
   if (inflightStops.has(runId)) return inflightStops.get(runId);
-  const p = stopTurn(auth, resumeToken, { timeoutMs, signal })
+  const p = stopTurn(authSource, resumeToken, { timeoutMs, signal })
     .then(r => Boolean(r.stopped))
     .catch(() => false)
     .finally(() => inflightStops.delete(runId));
@@ -138,7 +139,7 @@ function stopCloudOnce(runId, auth, resumeToken, timeoutMs = Math.max(5000, c.ca
   return p;
 }
 
-async function reconcileCloudStop(prev, auth, timeoutMs = Math.max(5000, c.cancelWaitMs), signal) {
+async function reconcileCloudStop(prev, timeoutMs = Math.max(5000, c.cancelWaitMs), signal) {
   if (!prev || !isRouted(prev) || prev.cloudStopped !== false) return { stopped: true, state: prev };
   const commit = patch => {
     const updated = { ...prev, ...patch, cloudStopped: true, updatedAt: Date.now() };
@@ -146,13 +147,12 @@ async function reconcileCloudStop(prev, auth, timeoutMs = Math.max(5000, c.cance
     if (store.session(prev.sessionId)?.runId === prev.runId) store.save(updated);
     return { stopped: true, state: updated };
   };
-  if (prev.resumeToken && auth?.cookie) {
-    if (await stopCloudOnce(prev.runId, auth, prev.resumeToken, timeoutMs, signal)) return commit({});
+  if (prev.resumeToken) {
+    if (await stopCloudOnce(prev.runId, prev.resumeToken, timeoutMs, signal)) return commit({});
   }
   signal?.throwIfAborted();
-  if (!auth?.cookie) return { stopped: false, state: prev };
   try {
-    const probe = await pollTurn(auth, {
+    const probe = await pollTurn(authSource, {
       conversationId: prev.conversationId,
       rootRequestId: prev.rootRequestId || prev.requestId,
       requestId: prev.requestId,
@@ -168,7 +168,7 @@ async function reconcileCloudStop(prev, auth, timeoutMs = Math.max(5000, c.cance
       });
     }
   } catch (err) {
-    if (signal?.aborted) throw err;
+    if (signal?.aborted || err instanceof AuthExpiredError) throw err;
   }
   return { stopped: false, state: prev };
 }
@@ -202,6 +202,60 @@ async function tryRefreshAuth(prevUpdatedAt = 0, signal) {
   }
   return r?.refreshed && r.auth ? r.auth : null;
 }
+
+const authFile = authPaths(store.dataDir).authFile;
+const authFp = a => (a?.cookie ? `${String(a.authuser || '0').trim() || '0'}:${canonicalCookie(a.cookie)}` : '');
+
+// Single process-level auth source with stat-cached hot-reload (no global blacklist poisoning).
+const authSource = (() => {
+  let cached = null;
+  let sig = '';
+
+  const statSig = () => {
+    try {
+      const st = statSync(authFile, { bigint: true });
+      return `${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+    } catch (err) {
+      if (err.code === 'ENOENT') return '';
+      throw err;
+    }
+  };
+
+  const get = (force = false) => {
+    const nextSig = statSig();
+    if (!nextSig) {
+      cached = null;
+      sig = '';
+      return null;
+    }
+    if (force || nextSig !== sig) {
+      const data = readAuth(store.dataDir);
+      cached = data;
+      sig = data ? nextSig : '';
+    }
+    return cached;
+  };
+
+  const recover = async (failedAuth, signal) => {
+    if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+    let disk = null;
+    try { disk = get(true); } catch { disk = null; }
+    if (
+      disk?.authStatus === 'ok' &&
+      disk.cookie &&
+      (authFp(disk) !== authFp(failedAuth) || (disk.updatedAt || 0) > (failedAuth?.updatedAt || 0))
+    ) {
+      return disk;
+    }
+    const next = await tryRefreshAuth(Math.max(disk?.updatedAt || 0, failedAuth?.updatedAt || 0), signal);
+    if (!next || next.authStatus !== 'ok') return null;
+    cached = next;
+    sig = '';
+    return next;
+  };
+
+  return { get, recover };
+})();
 
 const authExpiredMsg = 'Gemini auth expired. Run `gemini-run-mcp auth login` or `auth refresh`.';
 
@@ -253,13 +307,15 @@ function applyTurnFields(state, src, authuser) {
   if (src.responseId) state.responseId = src.responseId;
   if (src.resumeToken && !state.resumeToken) state.resumeToken = src.resumeToken;
   if (src.clientTurnId && !state.clientTurnId) state.clientTurnId = src.clientTurnId;
-  if (state.conversationId) state.webUrl = buildWebUrl(state.conversationId, authuser) || state.webUrl;
+  if (state.conversationId && (authuser || !state.webUrl)) {
+    state.webUrl = buildWebUrl(state.conversationId, authuser) || state.webUrl;
+  }
   if (src.actual) state.actual = src.actual;
   if (src.thoughtHeaders?.length) state.thoughtHeaders = src.thoughtHeaders;
   if (src.blockingCard) state.blockingCard = src.blockingCard;
 }
 
-function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null, modelSpec, timeoutMs, unlock, releaseSlot, takeover = false }) {
+function launchWorker({ state, prompt, attachments = [], sentHashes = null, modelSpec, timeoutMs, unlock, releaseSlot, takeover = false }) {
   const controller = new AbortController();
   const cancelController = new AbortController();
   let latestText = '';
@@ -290,151 +346,133 @@ function launchWorker({ state, auth, prompt, attachments = [], sentHashes = null
   void (async () => {
     let result;
     try {
-      let curAuth = auth, retriedAuth = false;
       const finishCancelled = async () => {
         if (!closing && (state.resumeToken || isRouted(state))) {
-          state.cloudStopped = await stopCloudOnce(state.runId, curAuth, state.resumeToken);
+          state.cloudStopped = await stopCloudOnce(state.runId, state.resumeToken, undefined, shutdownController.signal);
         }
         return { status: 'cancelled', error: 'Cancelled by user.', fullText: latestText };
       };
-      for (;;) {
-        const isTakeover = takeover || isRouted(state);
-        const identifiers = isTakeover
-          ? {
-              conversationId: state.conversationId,
-              rootRequestId: state.rootRequestId || state.requestId,
-              requestId: state.requestId,
-              responseId: state.responseId,
-              resumeToken: state.resumeToken || '',
-              clientTurnId: state.clientTurnId || '',
-            }
-          : (state.conversationId
-            ? { conversationId: state.conversationId, ...(state.parentRequestId && state.parentResponseId ? { parentRequestId: state.parentRequestId, parentResponseId: state.parentResponseId } : {}) }
-            : {});
-        try {
-          const res = await executeTurn(curAuth, {
-            prompt, modelSpec,
-            identifiers, attachments, takeover: isTakeover,
-            timeoutMs: Math.max(1000, deadlineMs - Date.now()),
-            signal: controller.signal,
-            cancelSignal: cancelController.signal,
-          }, {
-            onDispatch: () => { subscriptionDispatched = true; },
-            onDispatchReset: () => {
-              subscriptionDispatched = false;
-              if (cancelController.signal.aborted) {
-                clearTimeout(cancelGraceTimer);
-                controller.abort('cancel');
-              }
-            },
-            onResumeToken: resumeToken => {
-              saveProgress({ resumeToken }, true);
-              if (cancelController.signal.aborted) {
-                clearTimeout(cancelGraceTimer);
-                controller.abort('cancel');
-              }
-            },
-            onRouted: ({ conversationId, rootRequestId, requestId, responseId, resumeToken, clientTurnId }) => {
-              saveProgress({
-                conversationId,
-                rootRequestId: state.rootRequestId || rootRequestId || requestId,
-                requestId,
-                ...(responseId ? { responseId } : {}),
-                ...(resumeToken ? { resumeToken } : {}),
-                ...(clientTurnId ? { clientTurnId } : {}),
-                ...(sentHashes && Object.keys(sentHashes).length ? { syncedFiles: { ...(state.syncedFiles || {}), ...sentHashes } } : {}),
-                webUrl: buildWebUrl(conversationId, curAuth.authuser),
-                resumable: true,
-                phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
-              }, true);
-              if (cancelController.signal.aborted && (resumeToken || state.resumeToken)) {
-                clearTimeout(cancelGraceTimer);
-                controller.abort('cancel');
-              }
-            },
-            onProgress: p => saveProgress({
-              ...(p.phase ? { phase: p.phase } : {}),
-              ...(p.requestId ? { requestId: p.requestId } : {}),
-              ...(p.responseId ? { responseId: p.responseId } : {}),
-              ...(p.thoughtHeaders?.length ? { thoughtHeaders: p.thoughtHeaders } : {}),
-              outputChars: p.outputChars ?? state.outputChars,
-              ...(p.textPreview ? { preview: p.textPreview } : {}),
-            }),
-          });
-          clearTimeout(cancelGraceTimer);
-          if (res.text) latestText = res.text;
-          applyTurnFields(state, res, curAuth.authuser);
-          if (sentHashes && Object.keys(sentHashes).length && isRouted(state) && res.phase !== 'FAILED' && !res.errors?.length) {
-            state.syncedFiles = { ...(state.syncedFiles || {}), ...sentHashes };
+      const isTakeover = takeover || isRouted(state);
+      const identifiers = isTakeover
+        ? {
+            conversationId: state.conversationId,
+            rootRequestId: state.rootRequestId || state.requestId,
+            requestId: state.requestId,
+            responseId: state.responseId,
+            resumeToken: state.resumeToken || '',
+            clientTurnId: state.clientTurnId || '',
           }
-          const naturallyCompleted = res.done && !res.aborted && !res.stopped && !res.errors?.length && !res.rpcError && !res.timedOut && res.phase !== 'FAILED';
-          if (naturallyCompleted && res.blockingCard) {
-            result = { status: 'needs_input', error: '', fullText: latestText };
-          } else if (naturallyCompleted && latestText.trim()) {
-            result = { status: 'completed', error: '', fullText: latestText };
-          } else if (controller.signal.aborted || cancelController.signal.aborted || res.aborted) {
-            result = await finishCancelled();
-          } else if (res.stopped || res.phase === 'STOPPED') {
-            state.cloudStopped = true;
-            result = { status: 'cancelled', error: 'Stopped on Gemini cloud.', fullText: latestText };
-          } else if (res.blockingCard) {
-            result = { status: 'needs_input', error: '', fullText: latestText };
-          } else if (res.errors?.length) {
-            state.errorCode = formatErrorCode(res.errors[0]);
-            result = { status: 'failed', error: res.errors[0].message || JSON.stringify(res.errors[0]).slice(0, 300), fullText: latestText };
-          } else if (res.rpcError) {
-            state.errorCode = res.errorCode || 'rpc_error';
-            if (isRouted(state)) state.cloudStopped = false;
-            result = { status: 'failed', error: `Gemini RPC error (${state.errorCode}).`, fullText: latestText };
-          } else if (res.timedOut) {
-            state.errorCode = 'timeout';
-            if (state.resumeToken || isRouted(state)) {
-              const cloudStopped = await stopCloudOnce(state.runId, curAuth, state.resumeToken);
-              state.cloudStopped = cloudStopped;
-              const warn = cloudStopped ? '' : ' Cloud stop unconfirmed; wait or start a new session before retrying.';
-              result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.${warn}`, fullText: latestText };
-            } else {
-              result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
+        : (state.conversationId
+          ? { conversationId: state.conversationId, ...(state.parentRequestId && state.parentResponseId ? { parentRequestId: state.parentRequestId, parentResponseId: state.parentResponseId } : {}) }
+          : {});
+      try {
+        const res = await executeTurn(authSource, {
+          prompt, modelSpec,
+          identifiers, attachments, takeover: isTakeover,
+          timeoutMs: Math.max(1000, deadlineMs - Date.now()),
+          signal: controller.signal,
+          cancelSignal: cancelController.signal,
+        }, {
+          onDispatch: () => { subscriptionDispatched = true; },
+          onDispatchReset: () => {
+            subscriptionDispatched = false;
+            if (cancelController.signal.aborted) {
+              clearTimeout(cancelGraceTimer);
+              controller.abort('cancel');
             }
-          } else if (res.phase === 'FAILED') {
-            result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
-          } else if (!latestText.trim()) {
-            state.errorCode = res.done || res.emptyResponse ? 'empty_response' : 'incomplete_turn';
-            if (!res.done && !res.emptyResponse && isRouted(state)) state.cloudStopped = false;
-            result = {
-              status: 'failed',
-              error: res.done || res.emptyResponse ? 'Gemini completed without returning any text.' : 'Turn ended before completion without output.',
-              fullText: '',
-            };
+          },
+          onResumeToken: resumeToken => {
+            saveProgress({ resumeToken }, true);
+            if (cancelController.signal.aborted) {
+              clearTimeout(cancelGraceTimer);
+              controller.abort('cancel');
+            }
+          },
+          onRouted: ({ conversationId, rootRequestId, requestId, responseId, resumeToken, clientTurnId }) => {
+            saveProgress({
+              conversationId,
+              rootRequestId: state.rootRequestId || rootRequestId || requestId,
+              requestId,
+              ...(responseId ? { responseId } : {}),
+              ...(resumeToken ? { resumeToken } : {}),
+              ...(clientTurnId ? { clientTurnId } : {}),
+              ...(sentHashes && Object.keys(sentHashes).length ? { syncedFiles: { ...(state.syncedFiles || {}), ...sentHashes } } : {}),
+              webUrl: buildWebUrl(conversationId, authSource.get()?.authuser),
+              resumable: true,
+              phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
+            }, true);
+            if (cancelController.signal.aborted && (resumeToken || state.resumeToken)) {
+              clearTimeout(cancelGraceTimer);
+              controller.abort('cancel');
+            }
+          },
+          onProgress: p => saveProgress({
+            ...(p.phase ? { phase: p.phase } : {}),
+            ...(p.requestId ? { requestId: p.requestId } : {}),
+            ...(p.responseId ? { responseId: p.responseId } : {}),
+            ...(p.thoughtHeaders?.length ? { thoughtHeaders: p.thoughtHeaders } : {}),
+            ...(p.outputChars !== undefined ? { outputChars: p.outputChars, preview: p.textPreview || '' } : {}),
+          }),
+        });
+        clearTimeout(cancelGraceTimer);
+        if (res.text) latestText = res.text;
+        applyTurnFields(state, res, authSource.get()?.authuser);
+        if (sentHashes && Object.keys(sentHashes).length && isRouted(state) && res.phase !== 'FAILED' && !res.errors?.length) {
+          state.syncedFiles = { ...(state.syncedFiles || {}), ...sentHashes };
+        }
+        const naturallyCompleted = res.done && !res.aborted && !res.stopped && !res.errors?.length && !res.rpcError && !res.timedOut && res.phase !== 'FAILED';
+        if (naturallyCompleted && res.blockingCard) {
+          result = { status: 'needs_input', error: '', fullText: latestText };
+        } else if (naturallyCompleted && latestText.trim()) {
+          result = { status: 'completed', error: '', fullText: latestText };
+        } else if (controller.signal.aborted || cancelController.signal.aborted || res.aborted) {
+          result = await finishCancelled();
+        } else if (res.stopped || res.phase === 'STOPPED') {
+          state.cloudStopped = true;
+          result = { status: 'cancelled', error: 'Stopped on Gemini cloud.', fullText: latestText };
+        } else if (res.blockingCard) {
+          result = { status: 'needs_input', error: '', fullText: latestText };
+        } else if (res.errors?.length) {
+          state.errorCode = formatErrorCode(res.errors[0]);
+          result = { status: 'failed', error: res.errors[0].message || JSON.stringify(res.errors[0]).slice(0, 300), fullText: latestText };
+        } else if (res.rpcError) {
+          state.errorCode = res.errorCode || 'rpc_error';
+          if (isRouted(state)) state.cloudStopped = false;
+          result = { status: 'failed', error: `Gemini RPC error (${state.errorCode}).`, fullText: latestText };
+        } else if (res.timedOut) {
+          state.errorCode = 'timeout';
+          if (state.resumeToken || isRouted(state)) {
+            const cloudStopped = await stopCloudOnce(state.runId, state.resumeToken, undefined, shutdownController.signal);
+            state.cloudStopped = cloudStopped;
+            const warn = cloudStopped ? '' : ' Cloud stop unconfirmed; wait or start a new session before retrying.';
+            result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.${warn}`, fullText: latestText };
           } else {
-            result = { status: 'completed', error: '', fullText: latestText };
+            result = { status: 'timeout', error: `Timed out after ${timeoutMs}ms.`, fullText: latestText };
           }
-          break;
-        } catch (err) {
-          clearTimeout(cancelGraceTimer);
-          if (controller.signal.aborted || cancelController.signal.aborted) {
-            result = await finishCancelled();
-            break;
-          }
-          if (err instanceof AuthExpiredError && !retriedAuth) {
-            retriedAuth = true;
-            const refreshSignal = AbortSignal.any([controller.signal, cancelController.signal]);
-            const next = await tryRefreshAuth(curAuth.updatedAt, refreshSignal).catch(() => null);
-            if (controller.signal.aborted || cancelController.signal.aborted) {
-              result = await finishCancelled();
-              break;
-            }
-            if (next) { curAuth = next; continue; }
-          }
-          if (err instanceof AuthExpiredError) {
-            state.errorCode = 'auth_expired';
-            if (isRouted(state)) state.cloudStopped = false;
-            result = { status: 'failed', error: authExpiredMsg, fullText: latestText };
-            break;
-          }
+        } else if (res.phase === 'FAILED') {
+          result = { status: 'failed', error: 'Gemini reported phase FAILED.', fullText: latestText };
+        } else if (!latestText.trim()) {
+          state.errorCode = res.done || res.emptyResponse ? 'empty_response' : 'incomplete_turn';
+          if (!res.done && !res.emptyResponse && isRouted(state)) state.cloudStopped = false;
+          result = {
+            status: 'failed',
+            error: res.done || res.emptyResponse ? 'Gemini completed without returning any text.' : 'Turn ended before completion without output.',
+            fullText: '',
+          };
+        } else {
+          result = { status: 'completed', error: '', fullText: latestText };
+        }
+      } catch (err) {
+        clearTimeout(cancelGraceTimer);
+        if (controller.signal.aborted || cancelController.signal.aborted) {
+          result = await finishCancelled();
+        } else if (err instanceof AuthExpiredError) {
+          state.errorCode = 'auth_expired';
+          if (isRouted(state)) state.cloudStopped = false;
+          result = { status: 'failed', error: authExpiredMsg, fullText: latestText };
+        } else {
           if (isRouted(state)) state.cloudStopped = false;
           result = { status: 'failed', error: err.message, fullText: latestText };
-          break;
         }
       }
     } catch (err) {
@@ -477,10 +515,11 @@ async function maybeTakeover(state) {
       lastLockProbe.delete(state.runId);
       return fresh;
     }
-    const auth = readAuth(store.dataDir);
+    let auth = null;
+    try { auth = authSource.get(true); } catch { auth = null; }
     if (store.hasAbortRequest(fresh.sessionId, fresh.runId)) {
       if (fresh.resumeToken || isRouted(fresh)) {
-        fresh.cloudStopped = await stopCloudOnce(fresh.runId, auth, fresh.resumeToken);
+        fresh.cloudStopped = await stopCloudOnce(fresh.runId, fresh.resumeToken);
       }
       if (closing) return fresh;
       lastLockProbe.delete(state.runId);
@@ -488,6 +527,7 @@ async function maybeTakeover(state) {
     }
     if (!auth?.cookie) {
       fresh.errorCode = 'auth_expired';
+      if (isRouted(fresh)) fresh.cloudStopped = false;
       lastLockProbe.delete(state.runId);
       return store.finish(fresh, 'failed', 'Cannot resume polling: auth.json missing. Run `gemini-run-mcp auth login`.', fresh.preview || '');
     }
@@ -495,7 +535,7 @@ async function maybeTakeover(state) {
     Object.assign(fresh, { ownerPid: process.pid, takeover: true, phase: 'POLLING', updatedAt: Date.now() });
     store.save(fresh);
     const modelSpec = { modeCategoryNum: fresh.modeCategoryNum ?? 0, thinkingNum: fresh.thinkingNum ?? 0, requestedModel: fresh.model || 'auto' };
-    launchWorker({ state: fresh, auth, prompt: '', modelSpec, timeoutMs: fresh.timeoutMs || c.timeoutMs, unlock, releaseSlot: null, takeover: true });
+    launchWorker({ state: fresh, prompt: '', modelSpec, timeoutMs: fresh.timeoutMs || c.timeoutMs, unlock, releaseSlot: null, takeover: true });
     transferred = true;
     return fresh;
   } finally { if (!transferred) unlock(); }
@@ -503,9 +543,9 @@ async function maybeTakeover(state) {
 
 async function run(a, signal) {
   validateGitDiff(a.gitDiff);
-  let auth = readAuth(store.dataDir);
+  let auth = authSource.get(true);
   if (!auth?.cookie) return errorResult('auth_expired', 'Not authenticated. Run `gemini-run-mcp auth login` or `gemini-run-mcp auth import`.');
-  if (auth.authStatus !== 'ok') auth = (await tryRefreshAuth(auth.updatedAt || 0, signal)) || auth;
+  if (auth.authStatus !== 'ok') auth = (await authSource.recover(auth, signal)) || auth;
   signal?.throwIfAborted();
   if (auth.authStatus !== 'ok') return errorResult('auth_expired', authExpiredMsg);
 
@@ -552,7 +592,13 @@ async function run(a, signal) {
       prev = store.recover(store.session(sessionId));
       if (prev.status === 'running') return errorResult('session-busy', 'Session still has a routed running turn; call gemini_wait to recover it.', { sessionId, activeRunId: prev.runId });
       if (isRouted(prev) && prev.cloudStopped === false) {
-        const rec = await reconcileCloudStop(prev, auth, undefined, signal);
+        let rec;
+        try {
+          rec = await reconcileCloudStop(prev, undefined, signal);
+        } catch (err) {
+          if (err instanceof AuthExpiredError) return errorResult('auth_expired', authExpiredMsg);
+          throw err;
+        }
         signal?.throwIfAborted();
         prev = rec.state;
         if (!rec.stopped) {
@@ -562,6 +608,7 @@ async function run(a, signal) {
       if (!prev.conversationId) return errorResult('not-resumable', 'No cloud conversationId was recorded.', { sessionId });
     }
 
+    auth = authSource.get() || auth;
     const cwd = resolveCwd(a.cwd, prev?.cwd);
     const modelSpec = resolveModelAndEffort(a.model ?? prev?.model ?? c.defaultModel ?? 'auto', a.reasoningEffort ?? prev?.reasoningEffort ?? c.defaultReasoningEffort ?? 'high', auth.models || []);
     const timeoutMs = Math.min(c.maxTimeoutMs, a.timeoutMs ?? c.timeoutMs);
@@ -576,30 +623,22 @@ async function run(a, signal) {
     if (!unlock) throw new Error('Fresh session ID collision. Please retry.');
 
     const prevSynced = prev?.conversationId && prev?.syncedFiles ? prev.syncedFiles : null;
-    let ctx, retriedCtxAuth = false;
-    for (;;) {
-      try {
-        ctx = await prepareTurnContext({
-          cwd,
-          files: a.files,
-          gitDiff: a.gitDiff,
-          syncedFiles: prevSynced,
-          maxInlineBytes: c.maxInlineBytes,
-          maxBundleBytes: c.maxBundleBytes,
-          uploadFn: item => scottyUpload(auth, item),
-          signal,
-        });
-        break;
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        if (err instanceof AuthExpiredError && !retriedCtxAuth) {
-          retriedCtxAuth = true;
-          const next = await tryRefreshAuth(auth.updatedAt, signal);
-          if (next) { auth = next; continue; }
-        }
-        if (err instanceof AuthExpiredError) return errorResult('auth_expired', authExpiredMsg);
-        throw err;
-      }
+    let ctx;
+    try {
+      ctx = await prepareTurnContext({
+        cwd,
+        files: a.files,
+        gitDiff: a.gitDiff,
+        syncedFiles: prevSynced,
+        maxInlineBytes: c.maxInlineBytes,
+        maxBundleBytes: c.maxBundleBytes,
+        uploadFn: item => scottyUpload(authSource, item),
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (err instanceof AuthExpiredError) return errorResult('auth_expired', authExpiredMsg);
+      throw err;
     }
 
     if (closing) throw new Error('Server shutting down');
@@ -610,7 +649,7 @@ async function run(a, signal) {
     const state = {
       sessionId, runId, conversationId: convId, rootRequestId: '', requestId: '', responseId: '',
       parentRequestId, parentResponseId, resumeToken: '', clientTurnId: '',
-      webUrl: convId ? buildWebUrl(convId, auth.authuser) : '', label: a.label ?? prev?.label ?? '',
+      webUrl: convId ? buildWebUrl(convId, authSource.get()?.authuser) : '', label: a.label ?? prev?.label ?? '',
       cwd, model: modelSpec.requestedModel, modelDisplay: modelSpec.modelDisplay,
       modeCategoryNum: modelSpec.modeCategoryNum, thinkingNum: modelSpec.thinkingNum,
       reasoningEffort: modelSpec.effortKey, timeoutMs,
@@ -624,7 +663,7 @@ async function run(a, signal) {
     store.clearAbortRequest(sessionId, runId);
     store.save(state);
     if (cloudUnlock) { cloudUnlock(); cloudUnlock = null; }
-    launchWorker({ state, auth, prompt: ctx.inlineText ? `${ctx.inlineText}\n\n${a.prompt}` : a.prompt, attachments: ctx.attachments, sentHashes: ctx.sentHashes, modelSpec, timeoutMs, unlock, releaseSlot });
+    launchWorker({ state, prompt: ctx.inlineText ? `${ctx.inlineText}\n\n${a.prompt}` : a.prompt, attachments: ctx.attachments, sentHashes: ctx.sentHashes, modelSpec, timeoutMs, unlock, releaseSlot });
     transferred = true;
 
     if (a.waitMs) {
@@ -681,15 +720,14 @@ async function collect(targets, mode, waitMs, includeOutput, recent, signal) {
 
 async function cancel(a) {
   const targets = snapshot(a.sessionIds);
-  const auth = readAuth(store.dataDir);
   const stopPromises = new Map();
   const stopTimeoutMs = Math.max(5000, c.cancelWaitMs);
   for (const s of targets.filter(s => s.status === 'running')) {
     if (store.hasPendingOrTerminal(s)) continue;
     store.requestAbort(s.sessionId, s.runId);
     workers.get(s.runId)?.cancel();
-    if (s.resumeToken && auth?.cookie) {
-      stopPromises.set(s.runId, stopCloudOnce(s.runId, auth, s.resumeToken, stopTimeoutMs));
+    if (s.resumeToken) {
+      stopPromises.set(s.runId, stopCloudOnce(s.runId, s.resumeToken, stopTimeoutMs));
     }
   }
   const deadline = performance.now() + c.cancelWaitMs;
@@ -722,8 +760,15 @@ async function cancel(a) {
           try {
             const fresh = store.session(sessionId);
             if (fresh?.runId === runId && isRouted(fresh) && fresh.cloudStopped === false) {
-              const rec = await reconcileCloudStop(fresh, auth, stopTimeoutMs);
-              return { sessionId, runId, status: 'already-terminal', ...(webUrl ? { webUrl } : {}), cloudStopped: rec.stopped };
+              try {
+                const rec = await reconcileCloudStop(fresh, stopTimeoutMs);
+                return { sessionId, runId, status: 'already-terminal', ...(webUrl ? { webUrl } : {}), cloudStopped: rec.stopped };
+              } catch (err) {
+                if (err instanceof AuthExpiredError) {
+                  return { sessionId, runId, status: 'already-terminal', ...(webUrl ? { webUrl } : {}), cloudStopped: false, errorCode: 'auth_expired', error: authExpiredMsg };
+                }
+                throw err;
+              }
             }
           } finally { unlock(); }
         }
@@ -742,8 +787,8 @@ async function cancel(a) {
               if (fresh.status !== 'running') {
                 return base(fresh.status === 'cancelled' ? 'cancelled' : 'already-terminal', fresh);
               }
-              if (fresh.resumeToken && auth?.cookie && !stopPromises.has(runId)) {
-                stopPromises.set(runId, stopCloudOnce(runId, auth, fresh.resumeToken, stopTimeoutMs));
+              if (fresh.resumeToken && !stopPromises.has(runId)) {
+                stopPromises.set(runId, stopCloudOnce(runId, fresh.resumeToken, stopTimeoutMs));
               }
               const cs = await resolveCloudStopped(fresh);
               if (typeof cs.cloudStopped === 'boolean') fresh.cloudStopped = cs.cloudStopped;
@@ -833,6 +878,7 @@ function startMcpServer() {
   function shutdown() {
     if (closing) return;
     closing = true;
+    shutdownController.abort('shutdown');
     lines.close(); input.destroy();
     for (const req of requests.values()) req.abort();
     for (const w of workers.values()) {

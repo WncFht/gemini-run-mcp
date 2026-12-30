@@ -109,6 +109,27 @@ export function readAuth(dataDir) {
   }
 }
 
+export async function commitAuthMonotonic(dataDir, next) {
+  const p = authPaths(dataDir);
+  mkdirSync(p.dataDir, { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + 3000;
+  let unlock = acquireFileLock(p.refreshLock);
+  while (!unlock && Date.now() < deadline) {
+    await sleep(50);
+    unlock = acquireFileLock(p.refreshLock);
+  }
+  if (!unlock) throw new Error(`Timed out acquiring auth lock (${p.refreshLock}).`);
+  try {
+    const latest = readAuth(dataDir);
+    const updatedAt = Math.max(next.updatedAt || Date.now(), (latest?.updatedAt || 0) + 1);
+    const saved = { ...next, updatedAt };
+    writeAuth(dataDir, saved);
+    return saved;
+  } finally {
+    unlock();
+  }
+}
+
 export function writeAuth(dataDir, auth) {
   const p = authPaths(dataDir);
   mkdirSync(p.dataDir, { recursive: true, mode: 0o700 });
@@ -668,35 +689,40 @@ export async function refreshAuthSingleflight(
     }
     if (!autoRefresh) return { refreshed: false, reason: 'disabled', auth: disk };
     checkAborted();
-    writeFileSync(p.refreshMeta, String(Date.now()), { mode: 0o600 });
 
     let cookie;
     let source = disk?.source || null;
-    if (harvestFn) {
-      cookie = await harvestFn(p.dataDir, { signal });
-    } else {
-      const extracted = extractBrowserCookies({
-        browser: disk?.source?.browser || browser,
-        profile: disk?.source?.profile || '',
-      });
-      cookie = extracted.cookie;
-      source = { browser: extracted.browser, profile: extracted.profile };
-    }
-    checkAborted();
-    const next = await bootstrapWithEmailPin(cookie, disk, bootstrapFn, { signal });
-    checkAborted();
-    const wantEmail = String(disk?.email || '').trim().toLowerCase();
-    if (next.authStatus === 'ok') {
-      if (wantEmail && next.email && next.email.toLowerCase() !== wantEmail) {
-        return { refreshed: false, reason: 'email_mismatch', auth: disk };
+    try {
+      if (harvestFn) {
+        cookie = await harvestFn(p.dataDir, { signal });
+      } else {
+        const extracted = extractBrowserCookies({
+          browser: disk?.source?.browser || browser,
+          profile: disk?.source?.profile || '',
+        });
+        cookie = extracted.cookie;
+        source = { browser: extracted.browser, profile: extracted.profile };
       }
-      const updatedAt = Math.max(next.updatedAt || Date.now(), (disk?.updatedAt || 0) + 1);
-      const saved = { ...next, updatedAt, ...(source ? { source } : {}) };
-      writeAuth(dataDir, saved);
-      return { refreshed: true, reused: false, auth: saved };
+      checkAborted();
+      const next = await bootstrapWithEmailPin(cookie, disk, bootstrapFn, { signal });
+      checkAborted();
+      writeFileSync(p.refreshMeta, String(Date.now()), { mode: 0o600 });
+      const wantEmail = String(disk?.email || '').trim().toLowerCase();
+      if (next.authStatus === 'ok') {
+        if (wantEmail && next.email && next.email.toLowerCase() !== wantEmail) {
+          return { refreshed: false, reason: 'email_mismatch', auth: disk };
+        }
+        const updatedAt = Math.max(next.updatedAt || Date.now(), (disk?.updatedAt || 0) + 1);
+        const saved = { ...next, updatedAt, ...(source ? { source } : {}) };
+        writeAuth(dataDir, saved);
+        return { refreshed: true, reused: false, auth: saved };
+      }
+      if (disk) writeAuth(dataDir, { ...disk, authStatus: 'expired' });
+      return { refreshed: false, reason: 'expired', auth: next };
+    } catch (err) {
+      if (!signal?.aborted) writeFileSync(p.refreshMeta, String(Date.now()), { mode: 0o600 });
+      throw err;
     }
-    if (disk && !signal?.aborted) writeAuth(dataDir, { ...disk, authStatus: 'expired' });
-    return { refreshed: false, reason: 'expired', auth: next };
   } finally {
     unlock();
   }
@@ -1000,9 +1026,7 @@ export async function runAuthCli(argv, config = {}) {
       console.error('Bootstrap failed: session is not logged in (missing SNlM0e/email/XSRF).');
       return 1;
     }
-    const updatedAt = Math.max(next.updatedAt || Date.now(), (prev?.updatedAt || 0) + 1);
-    const saved = { ...next, updatedAt, source };
-    writeAuth(dataDir, saved);
+    const saved = await commitAuthMonotonic(dataDir, { ...next, source });
     console.log(`Authenticated as ${saved.email} (authuser=${saved.authuser}, ${saved.models.length} models) from ${source.browser} (${source.profile}).`);
     if (config.syncTargets?.length) {
       await pushAuthToTargets(dataDir, saved, config.syncTargets, { force: true }).catch(err => {
@@ -1099,7 +1123,7 @@ export async function runAuthCli(argv, config = {}) {
       console.error('Imported cookie failed bootstrap liveness check (SNlM0e + email/gaiaId + xsrfValid).');
       return 1;
     }
-    writeAuth(dataDir, next);
+    await commitAuthMonotonic(dataDir, next);
     console.log(`Imported ${next.email} (${next.models.length} models) into ${p.authFile}`);
     return 0;
   }

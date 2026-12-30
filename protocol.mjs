@@ -24,7 +24,6 @@ export const PROTO = {
     'COMPLETED',
     'FAILED',
     'STOPPED',
-    'HANDED_OFF',
     'REQUIRES_CLIENT_ACTION',
   ]),
 };
@@ -585,7 +584,15 @@ function decodeHnvqhbTurn(t) {
   if (!Array.isArray(t)) return null;
   const ids = Array.isArray(t[0]) ? t[0] : [];
   const parent = Array.isArray(t[1]) ? t[1] : [];
-  const userPrompts = Array.isArray(t[2]?.[0]) ? t[2][0] : null;
+  const q0 = Array.isArray(t[2]?.[0]) ? t[2][0][0] : t[2]?.[0];
+  const hasPromptText = typeof q0 === 'string'
+    ? q0.trim().length > 0
+    : (Array.isArray(q0) && q0.some(x => typeof x === 'string' && x.trim().length > 0));
+  const parentReqId = String(parent[1] || '');
+  const clientTurnId = typeof t[15] === 'string' ? t[15].trim() : '';
+  // Real wire evidence: client-initiated turns (including web image-only follow-ups) carry UUID t[15];
+  // cloud system continuation turns always have t[15] absent/empty AND no query.text at t[2][0][0].
+  const isSystemContinuation = Boolean(parentReqId) && !hasPromptText && !clientTurnId;
   const t3 = Array.isArray(t[3]) ? t[3] : [];
   const cands = Array.isArray(t3[0]) ? t3[0] : [];
   const cand = Array.isArray(cands[0]) && typeof cands[0][0] === 'string'
@@ -614,10 +621,10 @@ function decodeHnvqhbTurn(t) {
     conversationId: String(ids[0] || ''),
     requestId: String(ids[1] || ''),
     responseId: typeof cand[0] === 'string' ? cand[0] : '',
-    parentRequestId: String(parent[1] || ''),
-    clientTurnId: typeof t[15] === 'string' ? t[15] : '',
+    parentRequestId: parentReqId,
+    clientTurnId,
     timestamp: ts,
-    isSystemContinuation: Array.isArray(userPrompts) && userPrompts.length === 0,
+    isSystemContinuation,
     text: Array.isArray(cand[1]) && typeof cand[1][0] === 'string' ? cand[1][0] : '',
     candStatus: Array.isArray(cand[8]) && typeof cand[8][0] === 'number' ? cand[8][0] : null,
     completeFlag: t3[9] === true || t3[9] === 1,
@@ -710,16 +717,9 @@ export function parseHnvqhbResponse(
 
   // Walk immutable root -> system continuation chain; pick latest surviving sibling by timestamp.
   let cur = root;
-  const subcardByCid = new Map();
-  const anonSubcards = [];
-  const mergeSubcards = list => {
-    for (const sc of list) {
-      if (sc.cid) subcardByCid.set(sc.cid, sc);
-      else anonSubcards.push(sc);
-    }
-  };
-  mergeSubcards(cur.subcards);
+  let sawSubcards = cur.subcards.length > 0;
   const visited = new Set(cur.requestId ? [cur.requestId] : []);
+  const ancestorReqIds = [];
   for (;;) {
     if (!cur.requestId) break;
     const children = turns.filter(
@@ -728,19 +728,20 @@ export function parseHnvqhbResponse(
     if (!children.length) break;
     children.sort((a, b) => compareTimestamp(a.timestamp, b.timestamp));
     const next = children.at(-1);
+    ancestorReqIds.push(cur.requestId);
     visited.add(next.requestId);
     cur = next;
-    mergeSubcards(cur.subcards);
+    sawSubcards ||= cur.subcards.length > 0;
   }
 
-  const subcards = [...subcardByCid.values(), ...anonSubcards];
-  const hasOpenSubcards = subcards.some(
+  // Frontier-turn invariant: only current cur.subcards determine open/blocked state.
+  const hasOpenSubcards = cur.subcards.some(
     sc => !sc.isComplete && sc.status !== GOAL_STATUS.DONE && sc.status !== GOAL_STATUS.FAILED,
   );
   const hasBlocked = Boolean(
     cur.blockingCard ||
       cur.hasBlockedGoal ||
-      subcards.some(sc => sc.status === GOAL_STATUS.BLOCKED),
+      cur.subcards.some(sc => sc.status === GOAL_STATUS.BLOCKED),
   );
   const isStopped = Boolean(cur.stoppedFlag && !cur.text.trim());
 
@@ -751,12 +752,13 @@ export function parseHnvqhbResponse(
       rootRequestId: anchorReqId || root.requestId,
       requestId: cur.requestId,
       responseId: cur.responseId,
+      ancestorReqIds,
       isRootTurn: cur.requestId === root.requestId,
       text: cur.text,
       completeFlag: cur.completeFlag,
       candStatus: cur.candStatus,
       isStopped,
-      hasSubcards: subcards.length > 0,
+      hasSubcards: sawSubcards,
       curHasSubcards: cur.subcards.length > 0,
       hasOpenSubcards,
       hasBlocked,
