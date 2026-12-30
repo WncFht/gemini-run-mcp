@@ -1,5 +1,5 @@
 import { createDecipheriv, createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -690,7 +690,8 @@ export async function refreshAuthSingleflight(
       if (wantEmail && next.email && next.email.toLowerCase() !== wantEmail) {
         return { refreshed: false, reason: 'email_mismatch', auth: disk };
       }
-      const saved = { ...next, ...(source ? { source } : {}) };
+      const updatedAt = Math.max(next.updatedAt || Date.now(), (disk?.updatedAt || 0) + 1);
+      const saved = { ...next, updatedAt, ...(source ? { source } : {}) };
       writeAuth(dataDir, saved);
       return { refreshed: true, reused: false, auth: saved };
     }
@@ -704,6 +705,160 @@ export async function refreshAuthSingleflight(
 const AUTH_LOGIN_USAGE = 'Usage: gemini-run-mcp auth login [--browser <name>] [--profile <name>] [--authuser <n>]';
 const AUTH_REFRESH_USAGE = 'Usage: gemini-run-mcp auth refresh [--browser <name>] [--profile <name>] [--authuser <n>]';
 const AUTH_IMPORT_USAGE = 'Usage: gemini-run-mcp auth import --cookie <path|-> | --from-agx [account] [--authuser <n>]';
+const AUTH_SYNC_USAGE = 'Usage: gemini-run-mcp auth sync [host[:remoteDir] ...] [--force] [--quiet]';
+const DEFAULT_REMOTE_DATA_DIR = '~/.local/state/gemini-run-mcp';
+
+export function canonicalCookie(cookie) {
+  return String(cookie || '')
+    .split(';')
+    .map(part => part.trim())
+    .filter(Boolean)
+    .sort()
+    .join('; ');
+}
+
+export function parseSyncTarget(raw) {
+  const s = String(raw || '').trim();
+  const m = /^(\[[^\]]+\]|[^:]+)(?::(.+))?$/.exec(s);
+  if (!m) throw new Error(`Invalid sync target: ${raw}`);
+  const host = m[1];
+  const remoteDir = (m[2] ?? DEFAULT_REMOTE_DATA_DIR).trim();
+  if (!host || host.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(host)) {
+    throw new Error(`Invalid sync target host: ${raw}`);
+  }
+  if (!remoteDir || /[\0\r\n]/.test(remoteDir) || !(remoteDir === '~' || remoteDir.startsWith('~/') || remoteDir.startsWith('/'))) {
+    throw new Error(`Invalid sync target remoteDir (must start with "/", "~/", or be "~"): ${raw}`);
+  }
+  return { host, remoteDir, key: `${host}:${remoteDir}` };
+}
+
+function shellQuote(str) {
+  return `'${String(str).replace(/'/g, `'\\''`)}'`;
+}
+
+export function portableAuthPayload(auth) {
+  const { source: _s, syncedTargets: _st, ...clean } = auth || {};
+  return Buffer.from(JSON.stringify(clean, null, 2) + '\n', 'utf8');
+}
+
+function pushAuthToTarget(target, payloadBuf, { timeoutMs = 25_000, spawnFn = spawn } = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const tmpName = `.auth.tmp.${randomBytes(6).toString('hex')}`;
+    const remoteSh =
+      `sh -c 'umask 077; d=$1; case "$d" in "~") d="$HOME";; "~/"*) d="$HOME/\${d#~/}";; esac; ` +
+      `mkdir -p "$d" || exit 1; t="$d/${tmpName}"; ` +
+      `cat > "$t" && [ "$(wc -c < "$t")" -eq "$2" ] && mv -f "$t" "$d/auth.json" || { rm -f "$t"; exit 1; }' _ ` +
+      `${shellQuote(target.remoteDir)} ${payloadBuf.byteLength}`;
+    const args = [
+      '-o', 'PermitLocalCommand=no',
+      '-o', 'BatchMode=yes',
+      '-o', 'ClearAllForwardings=yes',
+      '-o', 'ConnectTimeout=15',
+      '-o', 'ServerAliveInterval=5',
+      '-o', 'ServerAliveCountMax=2',
+      '-T', '--', target.host, remoteSh,
+    ];
+    const child = spawnFn('ssh', args, { stdio: ['pipe', 'ignore', 'pipe'] });
+    let stderr = '';
+    let settled = false;
+    const finish = err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolvePromise();
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* exited */ }
+      finish(new Error(`ssh sync timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    child.stderr?.on('data', chunk => {
+      if (stderr.length < 1024) stderr += chunk.toString('utf8');
+    });
+    child.stdin?.on('error', () => { /* handle EPIPE via close/error */ });
+    child.on('error', err => finish(err));
+    child.on('close', code => {
+      if (code === 0) finish(null);
+      else finish(new Error(`ssh exited ${code}${stderr.trim() ? `: ${stderr.trim()}` : ''}`));
+    });
+    child.stdin?.end(payloadBuf);
+  });
+}
+
+export async function pushAuthToTargets(
+  dataDir,
+  auth,
+  rawTargets,
+  { force = false, quiet = false, pushFn = pushAuthToTarget } = {},
+) {
+  const seen = new Set();
+  const parsed = [];
+  for (const raw of rawTargets || []) {
+    const t = parseSyncTarget(raw);
+    if (!seen.has(t.key)) {
+      seen.add(t.key);
+      parsed.push(t);
+    }
+  }
+  const pending = force
+    ? parsed
+    : parsed.filter(t => auth?.syncedTargets?.[t.key] !== auth?.updatedAt);
+  if (!pending.length) {
+    return { ok: true, pushed: [], failed: [], skipped: parsed.map(t => t.key) };
+  }
+
+  const payloadBuf = portableAuthPayload(auth);
+  const settled = await Promise.allSettled(pending.map(t => pushFn(t, payloadBuf)));
+  const pushed = [];
+  const failed = [];
+  for (let i = 0; i < pending.length; i++) {
+    const r = settled[i];
+    if (r.status === 'fulfilled') {
+      pushed.push(pending[i].key);
+    } else {
+      const msg = r.reason?.message || String(r.reason);
+      failed.push({ key: pending[i].key, error: msg });
+      console.error(`auth sync failed for ${pending[i].key}: ${msg}`);
+    }
+  }
+
+  if (pushed.length && dataDir && auth?.updatedAt) {
+    const p = authPaths(dataDir);
+    mkdirSync(p.dataDir, { recursive: true, mode: 0o700 });
+    const deadline = Date.now() + 3000;
+    let unlock = acquireFileLock(p.refreshLock);
+    while (!unlock && Date.now() < deadline) {
+      await sleep(100);
+      unlock = acquireFileLock(p.refreshLock);
+    }
+    if (unlock) {
+      try {
+        const latest = readAuth(dataDir);
+        if (latest && latest.updatedAt === auth.updatedAt) {
+          const nextMap = {};
+          for (const [k, ts] of Object.entries(latest.syncedTargets || {})) {
+            if (ts === auth.updatedAt) nextMap[k] = ts;
+          }
+          for (const k of pushed) nextMap[k] = auth.updatedAt;
+          writeAuth(dataDir, { ...latest, syncedTargets: nextMap });
+        }
+      } finally {
+        unlock();
+      }
+    }
+  }
+
+  if (!quiet && pushed.length) {
+    console.log(`Synced auth (${auth.email || 'unknown'}) to ${pushed.join(', ')}`);
+  }
+  return {
+    ok: failed.length === 0,
+    pushed,
+    failed,
+    skipped: parsed.filter(t => !pending.includes(t)).map(t => t.key),
+  };
+}
 
 function isValidAuthuser(v) {
   return typeof v === 'string' && /^\d+$/.test(v);
@@ -845,10 +1000,63 @@ export async function runAuthCli(argv, config = {}) {
       console.error('Bootstrap failed: session is not logged in (missing SNlM0e/email/XSRF).');
       return 1;
     }
-    const saved = { ...next, source };
+    const updatedAt = Math.max(next.updatedAt || Date.now(), (prev?.updatedAt || 0) + 1);
+    const saved = { ...next, updatedAt, source };
     writeAuth(dataDir, saved);
     console.log(`Authenticated as ${saved.email} (authuser=${saved.authuser}, ${saved.models.length} models) from ${source.browser} (${source.profile}).`);
+    if (config.syncTargets?.length) {
+      await pushAuthToTargets(dataDir, saved, config.syncTargets, { force: true }).catch(err => {
+        console.error(`auth sync fan-out error: ${err.message}`);
+      });
+    }
     return 0;
+  }
+  if (sub === 'sync') {
+    let force = false;
+    let quiet = false;
+    const cliTargets = [];
+    for (const arg of rest) {
+      if (arg === '--force') force = true;
+      else if (arg === '--quiet') quiet = true;
+      else if (arg.startsWith('-')) {
+        console.error(`Unknown argument: ${arg}\n${AUTH_SYNC_USAGE}`);
+        return 1;
+      } else {
+        cliTargets.push(arg);
+      }
+    }
+    const rawTargets = cliTargets.length ? cliTargets : (config.syncTargets || []);
+    if (!rawTargets.length) {
+      console.error(`No sync targets configured. Pass host[:remoteDir] or set syncTargets in config.json.\n${AUTH_SYNC_USAGE}`);
+      return 1;
+    }
+
+    const disk = readAuth(dataDir);
+    let currentAuth = disk;
+    let needsRefresh = force || !disk || disk.authStatus !== 'ok';
+    if (!needsRefresh) {
+      const extracted = extractBrowserCookies({
+        browser: disk?.source?.browser || config.browser || '',
+        profile: disk?.source?.profile || '',
+      });
+      if (canonicalCookie(disk.cookie) !== canonicalCookie(extracted.cookie)) {
+        needsRefresh = true;
+      }
+    }
+    if (needsRefresh) {
+      const r = await refreshAuthSingleflight(dataDir, force ? 0 : (disk?.updatedAt || 0), {
+        browser: disk?.source?.browser || config.browser || '',
+        minCooldownMs: 0,
+        autoRefresh: true,
+      });
+      if (!r?.refreshed || !r.auth || r.auth.authStatus !== 'ok') {
+        console.error(`auth sync refresh failed (${r?.reason || 'unknown'}).`);
+        return 1;
+      }
+      currentAuth = r.auth;
+    }
+    const res = await pushAuthToTargets(dataDir, currentAuth, rawTargets, { force, quiet });
+    return res.ok ? 0 : 1;
   }
   if (sub === 'import') {
     let cookiePath = '';
@@ -895,6 +1103,6 @@ export async function runAuthCli(argv, config = {}) {
     console.log(`Imported ${next.email} (${next.models.length} models) into ${p.authFile}`);
     return 0;
   }
-  console.error(`Unknown auth subcommand: ${sub}. Use: login | refresh | status | import`);
+  console.error(`Unknown auth subcommand: ${sub}. Use: login | refresh | status | import | sync`);
   return 1;
 }

@@ -4,7 +4,7 @@ import { Socket } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { readAuth, refreshAuthSingleflight, runAuthCli } from './auth.mjs';
+import { pushAuthToTargets, readAuth, refreshAuthSingleflight, runAuthCli } from './auth.mjs';
 import { prepareTurnContext } from './context.mjs';
 import { buildWebUrl, formatErrorCode, resolveModelAndEffort } from './protocol.mjs';
 import { cloudSessionPattern, isOwnerDead, isRouted, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
@@ -188,14 +188,18 @@ function validateGitDiff(gitDiff) {
 }
 
 async function tryRefreshAuth(prevUpdatedAt = 0, signal) {
-  if (!c.autoRefresh) return null;
   if (signal?.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('aborted'));
-  const r = await refreshAuthSingleflight(store.dataDir, prevUpdatedAt, { browser: c.browser, autoRefresh: true, signal })
+  const r = await refreshAuthSingleflight(store.dataDir, prevUpdatedAt, { browser: c.browser, autoRefresh: c.autoRefresh, signal })
     .catch(err => {
       if (signal?.aborted) throw err;
       console.error('Auth refresh failed:', err.message);
       return null;
     });
+  if (r?.refreshed && !r.reused && r.auth && c.syncTargets?.length) {
+    void pushAuthToTargets(store.dataDir, r.auth, c.syncTargets, { quiet: true }).catch(err => {
+      console.error('Auth sync fan-out failed:', err.message);
+    });
+  }
   return r?.refreshed && r.auth ? r.auth : null;
 }
 
@@ -857,6 +861,6 @@ function startMcpServer() {
 }
 
 if (process.argv[2] === 'auth') {
-  try { process.exitCode = await runAuthCli(process.argv.slice(3), { dataDir: store.dataDir, browser: c.browser }); }
+  try { process.exitCode = await runAuthCli(process.argv.slice(3), { dataDir: store.dataDir, browser: c.browser, syncTargets: c.syncTargets }); }
   catch (err) { console.error(err.message); process.exitCode = 1; }
 } else startMcpServer();

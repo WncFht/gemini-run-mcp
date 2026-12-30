@@ -25,10 +25,14 @@ import { after, test } from 'node:test';
 import {
   acquireFileLock,
   bootstrapFromAgent,
+  canonicalCookie,
   decryptChromiumCookieValue,
   extractBrowserCookiesFromDb,
   filterGoogleCookies,
+  parseSyncTarget,
+  portableAuthPayload,
   probeAuthusers,
+  pushAuthToTargets,
   readAuth,
   refreshAuthSingleflight,
   runAuthCli,
@@ -2225,4 +2229,96 @@ test('invariants: server concurrent c_... lock, live-PID takeover, fast not-foun
     await b.close();
     await closeServer(mockSrv);
   }
+});
+
+test('auth sync: canonicalCookie, parseSyncTarget, portableAuthPayload, partial failure retry, monotonic updatedAt, and autoRefresh=false hot-reload', async () => {
+  // 1) canonicalCookie ignores lastAccess insertion ordering.
+  assert.equal(
+    canonicalCookie('SID=a; __Secure-1PSIDTS=ts1; SAPISID=b'),
+    canonicalCookie('SAPISID=b; SID=a; __Secure-1PSIDTS=ts1'),
+  );
+
+  // 2) parseSyncTarget accepts valid host, IPv6, ~/, and /abs paths; rejects flags/injection/relative paths.
+  assert.deepEqual(parseSyncTarget('archbox'), {
+    host: 'archbox',
+    remoteDir: '~/.local/state/gemini-run-mcp',
+    key: 'archbox:~/.local/state/gemini-run-mcp',
+  });
+  assert.deepEqual(parseSyncTarget('bsud-fht2:/mnt/data/gemini'), {
+    host: 'bsud-fht2',
+    remoteDir: '/mnt/data/gemini',
+    key: 'bsud-fht2:/mnt/data/gemini',
+  });
+  assert.deepEqual(parseSyncTarget('[::1]:~/custom'), {
+    host: '[::1]',
+    remoteDir: '~/custom',
+    key: '[::1]:~/custom',
+  });
+  for (const bad of ['', '-oProxyCommand=evil', 'host:relative/dir', 'host with space:/tmp', 'host:/tmp\nbad']) {
+    assert.throws(() => parseSyncTarget(bad), `should reject ${bad}`);
+  }
+
+  // 3) portableAuthPayload strips source and syncedTargets.
+  const payload = JSON.parse(portableAuthPayload({
+    email: 'u@example.com',
+    cookie: 'SID=1',
+    updatedAt: 5000,
+    source: { browser: 'chrome', profile: 'Default' },
+    syncedTargets: { 'archbox:~/.local/state/gemini-run-mcp': 5000 },
+  }).toString('utf8'));
+  assert.equal(payload.email, 'u@example.com');
+  assert.ok(!('source' in payload));
+  assert.ok(!('syncedTargets' in payload));
+
+  // 4) pushAuthToTargets records succeeded targets, retries only failed target next run, and never clobbers newer auth.json.
+  const syncDir = mkdtempSync(join(tmp, 'auth-sync-'));
+  const authV1 = { email: 'u@example.com', cookie: 'SID=1', authStatus: 'ok', updatedAt: 10_000, source: { browser: 'chrome', profile: 'Default' } };
+  writeAuth(syncDir, authV1);
+  const calls = [];
+  let failBsud = true;
+  const pushFn = async (target) => {
+    calls.push(target.host);
+    if (target.host === 'bsud-fht2' && failBsud) throw new Error('network down');
+  };
+  const targets = ['archbox', 'bsud-fht2:/mnt/data/gemini'];
+  const r1 = await pushAuthToTargets(syncDir, authV1, targets, { quiet: true, pushFn });
+  assert.equal(r1.ok, false);
+  assert.deepEqual(r1.pushed, ['archbox:~/.local/state/gemini-run-mcp']);
+  assert.equal(r1.failed.length, 1);
+
+  // Second run with same updatedAt only retries bsud-fht2!
+  failBsud = false;
+  calls.length = 0;
+  const diskAfterR1 = readAuth(syncDir);
+  const r2 = await pushAuthToTargets(syncDir, diskAfterR1, targets, { quiet: true, pushFn });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(calls, ['bsud-fht2']);
+  assert.equal(readAuth(syncDir).syncedTargets['bsud-fht2:/mnt/data/gemini'], 10_000);
+
+  // Third run with both already synced does 0 pushes!
+  calls.length = 0;
+  const r3 = await pushAuthToTargets(syncDir, readAuth(syncDir), targets, { quiet: true, pushFn });
+  assert.equal(r3.ok, true);
+  assert.deepEqual(calls, []);
+
+  // Guard: if a newer auth.json (updatedAt=20_000) landed while v1 push was in flight, v1 must NOT overwrite disk!
+  const authV2 = { ...authV1, cookie: 'SID=2', updatedAt: 20_000 };
+  writeAuth(syncDir, authV2);
+  await pushAuthToTargets(syncDir, authV1, ['archbox'], { force: true, quiet: true, pushFn });
+  assert.equal(readAuth(syncDir).updatedAt, 20_000);
+  assert.equal(readAuth(syncDir).cookie, 'SID=2');
+
+  // 5) Remote autoRefresh=false hot-reloads pushed auth.json (disk.updatedAt > prevUpdatedAt) without calling harvestFn or writing refreshMeta.
+  const remoteDir = mkdtempSync(join(tmp, 'auth-remote-'));
+  writeAuth(remoteDir, { email: 'u@example.com', cookie: 'SID=new', authStatus: 'ok', updatedAt: 5000 });
+  let harvested = 0;
+  const reloaded = await refreshAuthSingleflight(remoteDir, 4000, {
+    autoRefresh: false,
+    harvestFn: async () => { harvested++; return 'SID=unused'; },
+  });
+  assert.equal(reloaded.refreshed, true);
+  assert.equal(reloaded.reused, true);
+  assert.equal(reloaded.auth.cookie, 'SID=new');
+  assert.equal(harvested, 0);
+  assert.equal(existsSync(join(remoteDir, 'auth.refresh.meta')), false);
 });
