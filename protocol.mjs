@@ -716,8 +716,12 @@ export function parseHnvqhbResponse(
   if (!root) return { authExpired: false, turn: null };
 
   // Walk immutable root -> system continuation chain; pick latest surviving sibling by timestamp.
+  const hasOpen = list => list.some(
+    sc => !sc.isComplete && sc.status !== GOAL_STATUS.DONE && sc.status !== GOAL_STATUS.FAILED,
+  );
   let cur = root;
   let sawSubcards = cur.subcards.length > 0;
+  let ancestorHasOpenSubcards = false;
   const visited = new Set(cur.requestId ? [cur.requestId] : []);
   const ancestorReqIds = [];
   for (;;) {
@@ -729,15 +733,17 @@ export function parseHnvqhbResponse(
     children.sort((a, b) => compareTimestamp(a.timestamp, b.timestamp));
     const next = children.at(-1);
     ancestorReqIds.push(cur.requestId);
+    ancestorHasOpenSubcards ||= hasOpen(cur.subcards);
     visited.add(next.requestId);
     cur = next;
     sawSubcards ||= cur.subcards.length > 0;
   }
 
-  // Frontier-turn invariant: only current cur.subcards determine open/blocked state.
-  const hasOpenSubcards = cur.subcards.some(
-    sc => !sc.isComplete && sc.status !== GOAL_STATUS.DONE && sc.status !== GOAL_STATUS.FAILED,
-  );
+  // Frontier-turn authority when cur has text or reports its own subcards (immune to stale unhydrated ancestor subcards);
+  // for empty, subcard-less intermediate wakeup continuations, inherit open ancestor subcards so remaining subagents finish.
+  const hasOpenSubcards = cur.subcards.length > 0
+    ? hasOpen(cur.subcards)
+    : (!cur.text.trim() && !cur.stoppedFlag && ancestorHasOpenSubcards);
   const hasBlocked = Boolean(
     cur.blockingCard ||
       cur.hasBlockedGoal ||

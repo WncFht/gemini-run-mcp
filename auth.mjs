@@ -771,7 +771,7 @@ function pushAuthToTarget(target, payloadBuf, { timeoutMs = 25_000, spawnFn = sp
   return new Promise((resolvePromise, reject) => {
     const tmpName = `.auth.tmp.${randomBytes(6).toString('hex')}`;
     const remoteSh =
-      `sh -c 'umask 077; d=$1; case "$d" in "~") d="$HOME";; "~/"*) d="$HOME/\${d#~/}";; esac; ` +
+      `sh -c 'umask 077; d=$1; case "$d" in "~") d="$HOME";; "~/"*) d="$HOME/\${d#??}";; esac; ` +
       `mkdir -p "$d" || exit 1; t="$d/${tmpName}"; ` +
       `cat > "$t" && [ "$(wc -c < "$t")" -eq "$2" ] && mv -f "$t" "$d/auth.json" || { rm -f "$t"; exit 1; }' _ ` +
       `${shellQuote(target.remoteDir)} ${payloadBuf.byteLength}`;

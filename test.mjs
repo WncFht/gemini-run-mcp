@@ -593,6 +593,48 @@ test('protocol: frontier-turn subcards, attachment/null continuations, client im
   assert.equal(rss08.curHasSubcards, false);
   assert.equal(rss08.hasOpenSubcards, false);
 
+  // 1b) Empty subcard-less intermediate wakeup continuation inherits open ancestor subcards (prevents premature empty_response while sibling subagents run),
+  //     whereas once all ancestor subcards are DONE, an empty continuation reports hasOpenSubcards===false.
+  const emptyWakeup = makeHnvqhbTurn({
+    conversationId: 'c_wake',
+    requestId: 'r_wake',
+    responseId: 'rc_wake',
+    parentRequestId: 'r_root',
+    userPrompts: [],
+    text: '',
+    completeFlag: true,
+    candStatus: 2,
+  });
+  const rootStillRunning = makeHnvqhbTurn({
+    conversationId: 'c_wake',
+    requestId: 'r_root',
+    text: '正在并行调研...',
+    completeFlag: true,
+    candStatus: 2,
+    subcards: [
+      { cid: 'c_a', status: GOAL_STATUS.DONE, isComplete: true },
+      { cid: 'c_b', status: GOAL_STATUS.RUNNING, isComplete: false },
+    ],
+  });
+  const waking = parseHnvqhbResponse(makeBatchexecute('hNvQHb', [[emptyWakeup, rootStillRunning]]), { rootReqId: 'r_root' }).turn;
+  assert.equal(waking.requestId, 'r_wake');
+  assert.equal(waking.hasOpenSubcards, true);
+
+  const rootAllDone = makeHnvqhbTurn({
+    conversationId: 'c_wake',
+    requestId: 'r_root',
+    text: '正在并行调研...',
+    completeFlag: true,
+    candStatus: 2,
+    subcards: [
+      { cid: 'c_a', status: GOAL_STATUS.DONE, isComplete: true },
+      { cid: 'c_b', status: GOAL_STATUS.DONE, isComplete: true },
+    ],
+  });
+  const doneEmpty = parseHnvqhbResponse(makeBatchexecute('hNvQHb', [[emptyWakeup, rootAllDone]]), { rootReqId: 'r_root' }).turn;
+  assert.equal(doneEmpty.requestId, 'r_wake');
+  assert.equal(doneEmpty.hasOpenSubcards, false);
+
   // 2) Root turn with BLOCKED subcard + continuation turn (cur.subcards=[]) -> hasBlocked===false.
   const rootBlocked = makeHnvqhbTurn({
     conversationId: 'c_blk_hist',
