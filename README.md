@@ -117,6 +117,7 @@ gemini-run-mcp auth refresh
 | `maxConcurrent` | `3` | 跨窗口共享的最大并行任务数 |
 | `proxy` | `""` | 代理地址（留空自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`） |
 | `autoRefresh` | `true` | Cookie 过期时自动从本机浏览器重新同步最新会话（macOS 首次需在系统钥匙串弹窗点“始终允许”） |
+| `autoApprovePermissions` | `true` | 自动放行权限确认卡（`CARD_STYLE_PERMISSION`；问卷与草稿卡等仍返回 `needs_input`） |
 
 ## 测试
 

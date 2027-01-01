@@ -6,7 +6,13 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { authPaths, canonicalCookie, pushAuthToTargets, readAuth, refreshAuthSingleflight, runAuthCli } from './auth.mjs';
 import { prepareTurnContext } from './context.mjs';
-import { buildWebUrl, formatErrorCode, resolveModelAndEffort } from './protocol.mjs';
+import {
+  MODE_CATEGORY_INT_TO_ENUM,
+  THINKING_LEVEL_INT_TO_ENUM,
+  buildWebUrl,
+  formatErrorCode,
+  resolveModelAndEffort,
+} from './protocol.mjs';
 import { cloudSessionPattern, isOwnerDead, isRouted, runIdPattern, sessionIdPattern, sinceUpdateSec, TERMINAL_STATUSES } from './run-reader.mjs';
 import * as store from './store.mjs';
 import { AuthExpiredError, configureProxy, executeTurn, pollTurn, scottyUpload, stopTurn } from './transport.mjs';
@@ -40,6 +46,7 @@ const tools = [
     reasoningEffort: choice(['low', 'medium', 'high', 'auto'], c.defaultReasoningEffort),
     sessionId: { ...runSessionSchema, description: 'Reuse g_... (or cloud c_...) for follow-ups/re-reviews so prior context stays in memory — pass only gitDiff or re-pass files[] (only modified files re-send).' },
     label: { type: 'string', maxLength: 80 },
+    autoApprovePermissions: { type: 'boolean', default: c.autoApprovePermissions, description: 'Auto-approve Gemini Web permission confirmation cards (cardStyle=PERMISSION).' },
     waitMs: integer(0, c.maxWaitMs, 0),
     timeoutMs: { ...integer(1, c.maxTimeoutMs, c.timeoutMs), description: 'Optional wall-clock limit in ms (timeout attempts cloud stop).' },
   }, ['prompt']),
@@ -130,12 +137,13 @@ const lastLockProbe = new Map();
 
 function stopCloudOnce(runId, resumeToken, timeoutMs = Math.max(5000, c.cancelWaitMs), signal = shutdownController.signal) {
   if (!resumeToken) return Promise.resolve(false);
-  if (inflightStops.has(runId)) return inflightStops.get(runId);
+  const key = `${runId}:${resumeToken}`;
+  if (inflightStops.has(key)) return inflightStops.get(key);
   const p = stopTurn(authSource, resumeToken, { timeoutMs, signal })
     .then(r => Boolean(r.stopped))
     .catch(() => false)
-    .finally(() => inflightStops.delete(runId));
-  inflightStops.set(runId, p);
+    .finally(() => inflightStops.delete(key));
+  inflightStops.set(key, p);
   return p;
 }
 
@@ -158,10 +166,11 @@ async function reconcileCloudStop(prev, timeoutMs = Math.max(5000, c.cancelWaitM
       requestId: prev.requestId,
       responseId: prev.responseId,
       clientTurnId: prev.clientTurnId || '',
+      autoApprovePermissions: false,
       timeoutMs: 0,
       signal,
     });
-    if (probe.done && !probe.rpcError) {
+    if (probe.done && !probe.rpcError && !probe.hasRunningSubcards) {
       return commit({
         ...(probe.requestId ? { requestId: probe.requestId } : {}),
         ...(probe.responseId ? { responseId: probe.responseId } : {}),
@@ -320,11 +329,12 @@ function launchWorker({ state, prompt, attachments = [], sentHashes = null, mode
   const cancelController = new AbortController();
   let latestText = '';
   let subscriptionDispatched = false;
+  let approvalDispatched = false;
   let cancelGraceTimer = null;
   const triggerCancel = () => {
     if (cancelController.signal.aborted) return;
     cancelController.abort('cancel');
-    if (subscriptionDispatched && !takeover && !state.resumeToken && !isRouted(state)) {
+    if ((subscriptionDispatched && !takeover && !state.resumeToken && !isRouted(state)) || approvalDispatched) {
       const graceMs = Math.min(Math.floor(c.cancelWaitMs / 2), 1500);
       if (graceMs > 0) {
         cancelGraceTimer = setTimeout(() => controller.abort('cancel'), graceMs);
@@ -369,6 +379,7 @@ function launchWorker({ state, prompt, attachments = [], sentHashes = null, mode
         const res = await executeTurn(authSource, {
           prompt, modelSpec,
           identifiers, attachments, takeover: isTakeover,
+          autoApprovePermissions: state.autoApprovePermissions ?? c.autoApprovePermissions,
           timeoutMs: Math.max(1000, deadlineMs - Date.now()),
           signal: controller.signal,
           cancelSignal: cancelController.signal,
@@ -402,6 +413,35 @@ function launchWorker({ state, prompt, attachments = [], sentHashes = null, mode
               phase: state.phase === 'starting' ? 'ROUTED' : state.phase,
             }, true);
             if (cancelController.signal.aborted && (resumeToken || state.resumeToken)) {
+              clearTimeout(cancelGraceTimer);
+              controller.abort('cancel');
+            }
+          },
+          onApprovalDispatch: () => { approvalDispatched = true; },
+          onApprovalDispatchReset: () => {
+            approvalDispatched = false;
+            if (cancelController.signal.aborted) {
+              clearTimeout(cancelGraceTimer);
+              controller.abort('cancel');
+            }
+          },
+          onReanchor: ({ conversationId, rootRequestId, requestId, responseId, resumeToken, clientTurnId }) => {
+            if (resumeToken) approvalDispatched = false;
+            saveProgress({
+              conversationId,
+              rootRequestId,
+              requestId,
+              responseId: responseId || '',
+              resumeToken: resumeToken || '',
+              clientTurnId: clientTurnId || '',
+              thoughtHeaders: [],
+              outputChars: 0,
+              preview: '',
+              blockingCard: null,
+              webUrl: buildWebUrl(conversationId, authSource.get()?.authuser),
+              resumable: true,
+            }, true);
+            if (cancelController.signal.aborted && resumeToken) {
               clearTimeout(cancelGraceTimer);
               controller.abort('cancel');
             }
@@ -534,7 +574,22 @@ async function maybeTakeover(state) {
     // Never acquire slotLock on hNvQHb takeover to prevent deadlock when all slots are busy.
     Object.assign(fresh, { ownerPid: process.pid, takeover: true, phase: 'POLLING', updatedAt: Date.now() });
     store.save(fresh);
-    const modelSpec = { modeCategoryNum: fresh.modeCategoryNum ?? 0, thinkingNum: fresh.thinkingNum ?? 0, requestedModel: fresh.model || 'auto' };
+    let modelSpec;
+    try {
+      modelSpec = resolveModelAndEffort(fresh.model || 'auto', fresh.reasoningEffort || 'high', auth.models || []);
+      if (!modelSpec.modeId && fresh.modeId) modelSpec.modeId = fresh.modeId;
+    } catch {
+      const modeCategoryNum = fresh.modeCategoryNum ?? 0;
+      const thinkingNum = fresh.thinkingNum ?? 0;
+      modelSpec = {
+        requestedModel: fresh.model || 'auto',
+        modeId: fresh.modeId || '',
+        modeCategoryNum,
+        modeCategory: MODE_CATEGORY_INT_TO_ENUM[modeCategoryNum] || 'MODE_CATEGORY_UNSPECIFIED',
+        thinkingNum,
+        thinkingLevel: THINKING_LEVEL_INT_TO_ENUM[thinkingNum] || 'THINKING_LEVEL_UNSPECIFIED',
+      };
+    }
     launchWorker({ state: fresh, prompt: '', modelSpec, timeoutMs: fresh.timeoutMs || c.timeoutMs, unlock, releaseSlot: null, takeover: true });
     transferred = true;
     return fresh;
@@ -651,8 +706,10 @@ async function run(a, signal) {
       parentRequestId, parentResponseId, resumeToken: '', clientTurnId: '',
       webUrl: convId ? buildWebUrl(convId, authSource.get()?.authuser) : '', label: a.label ?? prev?.label ?? '',
       cwd, model: modelSpec.requestedModel, modelDisplay: modelSpec.modelDisplay,
+      modeId: modelSpec.modeId || '',
       modeCategoryNum: modelSpec.modeCategoryNum, thinkingNum: modelSpec.thinkingNum,
       reasoningEffort: modelSpec.effortKey, timeoutMs,
+      autoApprovePermissions: a.autoApprovePermissions ?? prev?.autoApprovePermissions ?? c.autoApprovePermissions,
       status: 'running', phase: 'starting', ownerPid: process.pid, takeover: false,
       thoughtHeaders: [], outputChars: 0, totalChars: 0, preview: '',
       outputPath: store.outputFile(runId), actual: null, blockingCard: null, error: '', errorCode: '',
@@ -727,17 +784,31 @@ async function cancel(a) {
     store.requestAbort(s.sessionId, s.runId);
     workers.get(s.runId)?.cancel();
     if (s.resumeToken) {
-      stopPromises.set(s.runId, stopCloudOnce(s.runId, s.resumeToken, stopTimeoutMs));
+      stopPromises.set(s.runId, { token: s.resumeToken, promise: stopCloudOnce(s.runId, s.resumeToken, stopTimeoutMs) });
     }
   }
   const deadline = performance.now() + c.cancelWaitMs;
   const items = await Promise.all(targets.map(async target => {
     const { sessionId, runId, webUrl } = target;
+    const ensureStopPromise = token => {
+      if (!token) return null;
+      const cur = stopPromises.get(runId);
+      if (cur?.token === token) return cur;
+      const next = { token, promise: stopCloudOnce(runId, token, stopTimeoutMs) };
+      stopPromises.set(runId, next);
+      return next;
+    };
     const resolveCloudStopped = async (fallbackState = null) => {
-      if (stopPromises.has(runId)) {
+      if (fallbackState && TERMINAL_STATUSES.has(fallbackState.status) && typeof fallbackState.cloudStopped === 'boolean') {
+        return { cloudStopped: fallbackState.cloudStopped };
+      }
+      const curState = fallbackState || store.current(sessionId, runId);
+      const latestToken = curState?.resumeToken || '';
+      const entry = latestToken ? ensureStopPromise(latestToken) : (!curState ? stopPromises.get(runId) : null);
+      if (entry) {
         const rem = Math.max(0, deadline - performance.now());
         const settled = await Promise.race([
-          stopPromises.get(runId),
+          entry.promise,
           rem > 0 ? delay(rem).then(() => undefined) : Promise.resolve(undefined),
         ]);
         if (settled !== undefined) return { cloudStopped: settled };
@@ -787,9 +858,7 @@ async function cancel(a) {
               if (fresh.status !== 'running') {
                 return base(fresh.status === 'cancelled' ? 'cancelled' : 'already-terminal', fresh);
               }
-              if (fresh.resumeToken && !stopPromises.has(runId)) {
-                stopPromises.set(runId, stopCloudOnce(runId, fresh.resumeToken, stopTimeoutMs));
-              }
+              if (fresh.resumeToken) ensureStopPromise(fresh.resumeToken);
               const cs = await resolveCloudStopped(fresh);
               if (typeof cs.cloudStopped === 'boolean') fresh.cloudStopped = cs.cloudStopped;
               else if (isRouted(fresh)) fresh.cloudStopped = false;

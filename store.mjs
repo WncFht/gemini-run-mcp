@@ -21,6 +21,7 @@ const defaults = {
   maxInlineOutputChars: 12000,
   maxBatchInlineChars: 24000,
   autoRefresh: true,
+  autoApprovePermissions: true,
   browser: '',
   syncTargets: [],
   cancelWaitMs: 3000,

@@ -3,6 +3,7 @@ import http from 'node:http';
 import { canonicalCookie } from './auth.mjs';
 import {
   AUTH_ERROR_CODES,
+  CARD_STYLE,
   PROTO,
   batchexecutePost,
   buildAgentPageUrl,
@@ -13,6 +14,7 @@ import {
   createJsonObjectStreamParser,
   extractFrameSnapshot,
   formatErrorCode,
+  isAutoApprovablePermissionCard,
   parseHnvqhbResponse,
   parseValidXsrfToken,
   resolveRpcPrefix,
@@ -232,6 +234,7 @@ export async function submitTurn(
     modelSpec = {},
     identifiers = {},
     attachments = [],
+    remyMetadata = null,
     turnId = randomUUID(),
     timeoutMs = 30_000,
     resumeTokenWaitMs = 1500,
@@ -250,7 +253,8 @@ export async function submitTurn(
   if (cancelSignal?.aborted) throw (cancelSignal.reason instanceof Error ? cancelSignal.reason : new Error('aborted'));
   const effOrigin = String(origin).replace(/\/+$/, '');
   const { gqlSubscribeUrl } = buildRpcEndpoints(resolveRpcPrefix(auth), effOrigin);
-  const { body } = buildSubscribeBody({ prompt, turnId, auth, modelSpec, identifiers, attachments });
+  const { body } = buildSubscribeBody({ prompt, turnId, auth, modelSpec, identifiers, attachments, remyMetadata });
+  const isSubagentApproval = Boolean(remyMetadata?.subagentConversationId);
   const extHeader = buildExtHeader({
     bl: auth?.bl || PROTO.defaultBl,
     locale,
@@ -307,7 +311,7 @@ export async function submitTurn(
 
   const applyObjects = objs => {
     for (const obj of objs) {
-      const snap = extractFrameSnapshot(obj);
+      const snap = extractFrameSnapshot(obj, state.conversationId);
       if (snap.phase) state.phase = snap.phase;
       if (snap.conversationId) {
         state.turnConversationId = snap.conversationId;
@@ -355,12 +359,8 @@ export async function submitTurn(
         }
         state.done = true;
       }
-      if (snap.phase === 'FAILED' || snap.phase === 'STOPPED') {
-        state.done = true;
-      } else if (PROTO.terminalPhases.has(snap.phase) && state.rootRequestId && state.text.trim()) {
-        state.done = true;
-      }
-      if (!routedEmitted && state.turnConversationId && state.rootRequestId && state.phase !== 'FAILED') {
+      const emitRouted = () => {
+        if (routedEmitted) return;
         routedEmitted = true;
         onRouted?.({
           conversationId: state.turnConversationId,
@@ -370,7 +370,16 @@ export async function submitTurn(
           resumeToken: state.resumeToken,
           clientTurnId: turnId,
         });
+      };
+      if (snap.phase === 'FAILED' || snap.phase === 'STOPPED') {
+        state.done = true;
+      } else if (isSubagentApproval && snap.phase === 'HANDED_OFF' && state.turnConversationId && !snap.errors.length) {
+        state.done = true;
+        emitRouted();
+      } else if (PROTO.terminalPhases.has(snap.phase) && state.rootRequestId && state.text.trim()) {
+        state.done = true;
       }
+      if (state.turnConversationId && state.rootRequestId && state.phase !== 'FAILED') emitRouted();
     }
   };
 
@@ -472,6 +481,180 @@ export async function stopTurn(authOrSource, resumeToken, { origin = PROTO.origi
   );
 }
 
+const MAX_AUTO_APPROVALS = 10;
+const FALLBACK_BLOCKED_CARD = {
+  kind: 'blocked',
+  title: 'Action required',
+  summary: 'Gemini requires user confirmation or input in the web UI.',
+};
+
+function mergeCoords(prev, next = {}) {
+  return {
+    ...prev,
+    ...(next.conversationId ? { conversationId: next.conversationId } : {}),
+    ...(next.rootRequestId ? { rootRequestId: next.rootRequestId } : {}),
+    ...(next.requestId ? { requestId: next.requestId } : {}),
+    ...(next.responseId ? { responseId: next.responseId } : {}),
+    ...(next.resumeToken ? { resumeToken: next.resumeToken } : {}),
+    ...(next.clientTurnId ? { clientTurnId: next.clientTurnId } : {}),
+  };
+}
+
+function replaceCoords(fallbackCid, next) {
+  return {
+    conversationId: next.conversationId || fallbackCid,
+    rootRequestId: next.rootRequestId,
+    requestId: next.requestId || next.rootRequestId,
+    responseId: next.responseId || '',
+    resumeToken: next.resumeToken || '',
+    clientTurnId: next.clientTurnId || '',
+  };
+}
+
+function getCardKey(card, conversationId, requestId) {
+  if (card.uri) return card.uri;
+  const targetCid = card.subagentCid || conversationId;
+  const targetReqId = card.subagentCid ? (card.subagentTurnId || card.originRequestId || '') : requestId;
+  return `${targetCid}:${targetReqId}:${card.title}:${card.summary || ''}`;
+}
+
+function isTransientApprovalError(err) {
+  return /executeSubscription HTTP (?:429|502|503|504)\b/.test(err?.message || '');
+}
+
+async function submitTurnWithAuth(authOrSource, params, callbacks = {}) {
+  const {
+    prompt = '',
+    modelSpec = {},
+    identifiers = {},
+    attachments = [],
+    remyMetadata = null,
+    timeoutMs = 30_000,
+    resumeTokenWaitMs = 1500,
+    signal,
+    cancelSignal,
+    origin = PROTO.origin,
+    locale,
+    timezone,
+  } = params;
+  let coords = {
+    conversationId: identifiers.conversationId || '',
+    rootRequestId: identifiers.rootRequestId || identifiers.requestId || '',
+    requestId: identifiers.requestId || '',
+    responseId: identifiers.responseId || '',
+    resumeToken: identifiers.resumeToken || '',
+    clientTurnId: identifiers.clientTurnId || '',
+  };
+  const submitSignal = cancelSignal && signal
+    ? AbortSignal.any([signal, cancelSignal])
+    : (signal || cancelSignal);
+  let routedInAttempt = false;
+  const sub = await callWithAuth(
+    authOrSource,
+    async cur => {
+      // Never duplicate-POST executeSubscription if a prior attempt already routed before throwing AuthExpiredError.
+      if (routedInAttempt) return null;
+      return submitTurn(cur, {
+        prompt, modelSpec, identifiers, attachments, remyMetadata,
+        timeoutMs, resumeTokenWaitMs, signal, cancelSignal, origin,
+        locale: locale ?? cur?.locale ?? 'en-US',
+        timezone,
+        onDispatch: callbacks.onDispatch,
+        onDispatchReset: callbacks.onDispatchReset,
+        onResumeToken: tok => {
+          coords.resumeToken = tok;
+          callbacks.onResumeToken?.(tok);
+        },
+        onRouted: routedCoords => {
+          routedInAttempt = true;
+          coords = mergeCoords(coords, routedCoords);
+          callbacks.onRouted?.(coords);
+        },
+      });
+    },
+    submitSignal,
+  );
+  if (sub) coords = mergeCoords(coords, sub);
+  return { sub, coords };
+}
+
+async function fetchHnvqhb(authOrSource, conversationId, parseOpts, { origin, deadline, singleProbe = false, signal }) {
+  const inner = JSON.stringify([conversationId, 10, null, 1, [0], [4], null, 1]);
+  return callWithAuth(
+    authOrSource,
+    async cur => {
+      const curRem = deadline - Date.now();
+      const out = await batchexecutePost('hNvQHb', inner, cur, {
+        origin,
+        timeoutMs: Math.min(20_000, Math.max(1000, curRem > 0 ? curRem : (singleProbe ? 10_000 : 1000))),
+        signal,
+      });
+      if (out.res.status === 401 || out.res.status === 403) {
+        throw new AuthExpiredError(`hNvQHb HTTP ${out.res.status}`, { statusCode: out.res.status, routed: true });
+      }
+      if (!out.res.ok) return { res: out.res, parsed: null };
+      const p = parseHnvqhbResponse(out.rawText, parseOpts);
+      if (p.authExpired) {
+        throw new AuthExpiredError(`hNvQHb auth expired (${p.errorCode || 'login_redirect'})`, {
+          statusCode: 401,
+          routed: true,
+        });
+      }
+      return { res: out.res, parsed: p };
+    },
+    signal,
+  );
+}
+
+async function collectBlockingCards(authOrSource, t, { turnCid, approved, origin, deadline, signal }) {
+  const cards = [...(t.blockingCards || (t.blockingCard ? [t.blockingCard] : []))];
+  const nonApprovable = cards.find(c => !approved.has(getCardKey(c, turnCid, t.requestId)) && !isAutoApprovablePermissionCard(c));
+  if (nonApprovable) return { cards, immediate: nonApprovable, transientCids: [] };
+
+  const unapprovedSubCids = new Set(
+    cards
+      .filter(c => c.subagentCid && !approved.has(getCardKey(c, turnCid, t.requestId)))
+      .map(c => c.subagentCid),
+  );
+  const toFetch = (t.blockedSubagentCids || []).filter(cid => !unapprovedSubCids.has(cid));
+  if (!toFetch.length) return { cards, immediate: null, transientCids: [] };
+
+  const fetched = await Promise.all(toFetch.map(async subCid => {
+    try {
+      const out = await fetchHnvqhb(authOrSource, subCid, { latest: true }, { origin, deadline, signal });
+      if (out.res.status === 429 || out.res.status >= 500 || out.parsed?.rpcError) return { subCid, transient: true };
+      if (!out.res.ok || !out.parsed?.turn) return { subCid, failed: true };
+      return { subCid, turn: out.parsed.turn };
+    } catch (err) {
+      if (err instanceof AuthExpiredError || signal?.aborted) throw err;
+      return { subCid, transient: true };
+    }
+  }));
+
+  const transientCids = [];
+  for (const item of fetched) {
+    if (item.transient) { transientCids.push(item.subCid); continue; }
+    if (item.failed) {
+      return {
+        cards,
+        immediate: {
+          kind: 'blocked',
+          title: 'Action required',
+          summary: `Blocked subagent ${item.subCid} could not be inspected.`,
+          subagentCid: item.subCid,
+        },
+        transientCids,
+      };
+    }
+    for (const c of item.turn.blockingCards || []) {
+      if (c.subagentCid) { cards.push(c); continue; }
+      const subTurnId = c.originRequestId || item.turn.requestId;
+      cards.push({ ...c, subagentCid: item.subCid, ...(subTurnId ? { subagentTurnId: subTurnId } : {}) });
+    }
+  }
+  return { cards, immediate: null, transientCids };
+}
+
 export async function pollTurn(
   authOrSource,
   {
@@ -481,19 +664,25 @@ export async function pollTurn(
     responseId = '',
     clientTurnId = '',
     handedOff = false,
+    autoApprovePermissions = false,
     modelSpec = {},
     timeoutMs = 7_200_000,
     graceMs = 30_000,
+    resumeTokenWaitMs = 1500,
     pollIntervalMs,
     signal,
+    cancelSignal,
     origin = PROTO.origin,
   },
-  { onProgress } = {},
+  { onProgress, onReanchor, onApprovalDispatch, onApprovalDispatchReset } = {},
 ) {
   const effOrigin = String(origin).replace(/\/+$/, '');
   const singleProbe = timeoutMs <= 0;
   const deadline = Date.now() + timeoutMs;
-  const anchorReqId = rootRequestId || requestId;
+  let anchorReqId = rootRequestId || requestId;
+  let curResponseId = responseId;
+  let curClientTurnId = clientTurnId;
+  let curHandedOff = handedOff;
   const minBackoff = pollIntervalMs ?? 2000;
   const maxBackoff = pollIntervalMs ?? 15_000;
   let backoff = minBackoff;
@@ -503,7 +692,30 @@ export async function pollTurn(
   let lastText = '';
   let lastTurn = null;
   const supersededReqIds = new Set();
+  const approved = new Map(); // cardKey -> { at, subCid, hasUri }
+  let totalAutoApprovals = 0;
   let probed = false;
+
+  const lastApprovedAt = subCid => {
+    let latest = -1;
+    for (const entry of approved.values()) {
+      if (entry.subCid === subCid && entry.at > latest) latest = entry.at;
+    }
+    return latest;
+  };
+
+  const reanchor = nextCoords => {
+    anchorReqId = nextCoords.rootRequestId;
+    curResponseId = nextCoords.responseId || '';
+    curClientTurnId = nextCoords.clientTurnId || '';
+    lastText = '';
+    lastTurn = null;
+    graceSince = null;
+    graceKey = '';
+    backoff = minBackoff;
+    supersededReqIds.clear();
+    onReanchor?.(nextCoords);
+  };
 
   while (!signal?.aborted) {
     const rem = deadline - Date.now();
@@ -515,44 +727,22 @@ export async function pollTurn(
         conversationId,
         rootRequestId: anchorReqId,
         requestId: lastTurn?.requestId || anchorReqId,
-        responseId: lastTurn?.responseId || responseId,
+        responseId: lastTurn?.responseId || curResponseId,
         text: lastText,
         thoughtHeaders: lastTurn?.thoughtHeaders || [],
         blockingCard: null,
+        hasRunningSubcards: Boolean(lastTurn?.hasRunningSubcards),
         actual: computeActualAttribution(modelSpec, lastTurn || {}),
       };
     }
     probed = true;
-    const inner = JSON.stringify([conversationId, 10, null, 1, [0], [4], null, 1]);
     let res, parsed;
     try {
-      ({ res, parsed } = await callWithAuth(
+      ({ res, parsed } = await fetchHnvqhb(
         authOrSource,
-        async cur => {
-          const curRem = deadline - Date.now();
-          const out = await batchexecutePost('hNvQHb', inner, cur, {
-            origin: effOrigin,
-            timeoutMs: Math.min(20_000, Math.max(1000, curRem > 0 ? curRem : (singleProbe ? 10_000 : 1000))),
-            signal,
-          });
-          if (out.res.status === 401 || out.res.status === 403) {
-            throw new AuthExpiredError(`hNvQHb HTTP ${out.res.status}`, { statusCode: out.res.status, routed: true });
-          }
-          if (!out.res.ok) return { res: out.res, parsed: null };
-          const p = parseHnvqhbResponse(out.rawText, {
-            rootReqId: anchorReqId,
-            targetRespId: responseId,
-            clientTurnId,
-          });
-          if (p.authExpired) {
-            throw new AuthExpiredError(`hNvQHb auth expired (${p.errorCode || 'login_redirect'})`, {
-              statusCode: 401,
-              routed: true,
-            });
-          }
-          return { res: out.res, parsed: p };
-        },
-        signal,
+        conversationId,
+        { rootReqId: anchorReqId, targetRespId: curResponseId, clientTurnId: curClientTurnId },
+        { origin: effOrigin, deadline, singleProbe, signal },
       ));
     } catch (err) {
       if (signal?.aborted) break;
@@ -585,10 +775,11 @@ export async function pollTurn(
           conversationId,
           rootRequestId: anchorReqId,
           requestId: lastTurn?.requestId || anchorReqId,
-          responseId: lastTurn?.responseId || responseId,
+          responseId: lastTurn?.responseId || curResponseId,
           text: lastText,
           thoughtHeaders: lastTurn?.thoughtHeaders || [],
           blockingCard: null,
+          hasRunningSubcards: Boolean(lastTurn?.hasRunningSubcards),
           actual: computeActualAttribution(modelSpec, lastTurn || {}),
         };
       }
@@ -623,10 +814,11 @@ export async function pollTurn(
           conversationId: t.conversationId || conversationId,
           rootRequestId: t.rootRequestId || anchorReqId,
           requestId: t.requestId || anchorReqId,
-          responseId: t.responseId || responseId,
+          responseId: t.responseId || curResponseId,
           text: t.text,
           thoughtHeaders: t.thoughtHeaders,
           blockingCard: t.blockingCard,
+          hasRunningSubcards: Boolean(t.hasRunningSubcards),
           actual: computeActualAttribution(modelSpec, t),
           ...extra,
         });
@@ -648,22 +840,207 @@ export async function pollTurn(
           return Date.now() - graceSince >= graceMs;
         };
 
+        const approveCard = async (card, key, turnCid, turnReqId) => {
+          if (Date.now() >= deadline) return { outcome: 'deadline' };
+          if (totalAutoApprovals >= MAX_AUTO_APPROVALS) return { outcome: 'stop', card };
+          const isSubagent = Boolean(card.subagentCid && card.subagentCid !== turnCid);
+          const parentRequestId = card.originRequestId || t.requestId;
+          const parentResponseId = card.originResponseId || t.responseId;
+          const identifiers = isSubagent
+            ? { conversationId: card.subagentCid }
+            : {
+                conversationId: turnCid,
+                ...(parentRequestId && parentResponseId ? { parentRequestId, parentResponseId } : {}),
+              };
+          const remyMetadata = isSubagent
+            ? { subagentConversationId: card.subagentCid, ...(card.subagentTurnId ? { subagentTurnId: card.subagentTurnId } : {}) }
+            : null;
+          const prevAnchor = anchorReqId;
+          let reanchoredCoords = null;
+          const isValidRootReq = rid => Boolean(rid && rid !== prevAnchor && rid !== turnReqId);
+          const applyRootReanchor = coords => {
+            if (isSubagent || !isValidRootReq(coords.rootRequestId)) return;
+            const first = !reanchoredCoords;
+            reanchoredCoords = replaceCoords(turnCid, coords);
+            if (first) reanchor(reanchoredCoords);
+            else onReanchor?.(reanchoredCoords);
+          };
+
+          let subRes;
+          try {
+            subRes = await submitTurnWithAuth(
+              authOrSource,
+              {
+                prompt: card.approveQuery,
+                modelSpec,
+                identifiers,
+                remyMetadata,
+                timeoutMs: Math.min(30_000, Math.max(1000, deadline - Date.now())),
+                resumeTokenWaitMs,
+                signal,
+                cancelSignal,
+                origin: effOrigin,
+              },
+              {
+                onDispatch: isSubagent ? undefined : onApprovalDispatch,
+                onDispatchReset: isSubagent ? undefined : onApprovalDispatchReset,
+                onRouted: applyRootReanchor,
+                onResumeToken: tok => {
+                  if (!isSubagent && reanchoredCoords) {
+                    reanchoredCoords = { ...reanchoredCoords, resumeToken: tok };
+                    onReanchor?.(reanchoredCoords);
+                  }
+                },
+              },
+            );
+          } catch (err) {
+            if (signal?.aborted || cancelSignal?.aborted) return { outcome: 'abort' };
+            if (err instanceof AuthExpiredError) throw err;
+            if (isTransientApprovalError(err) && !waitGrace(`approve:${key}`)) {
+              backoff = minBackoff;
+              return { outcome: 'retry' };
+            }
+            return { outcome: 'stop', card };
+          } finally {
+            if (!isSubagent) onApprovalDispatchReset?.();
+          }
+          if (signal?.aborted || cancelSignal?.aborted || subRes.sub?.aborted) return { outcome: 'abort' };
+          const { sub, coords: nextCoords } = subRes;
+          if (sub?.errors?.length || sub?.phase === 'FAILED' || (isSubagent && sub?.phase === 'STOPPED')) {
+            return { outcome: 'stop', card };
+          }
+          if (!isSubagent) {
+            if (!reanchoredCoords && isValidRootReq(nextCoords.rootRequestId)) {
+              applyRootReanchor(nextCoords);
+            } else if (reanchoredCoords) {
+              const merged = mergeCoords(reanchoredCoords, {
+                ...(isValidRootReq(nextCoords.requestId) ? { requestId: nextCoords.requestId } : {}),
+                ...(nextCoords.responseId ? { responseId: nextCoords.responseId } : {}),
+                ...(nextCoords.resumeToken ? { resumeToken: nextCoords.resumeToken } : {}),
+              });
+              if (
+                merged.requestId !== reanchoredCoords.requestId ||
+                merged.responseId !== reanchoredCoords.responseId ||
+                merged.resumeToken !== reanchoredCoords.resumeToken
+              ) {
+                reanchoredCoords = merged;
+                if (merged.responseId) curResponseId = merged.responseId;
+                onReanchor?.(reanchoredCoords);
+              }
+            }
+            if (!reanchoredCoords) return { outcome: 'stop', card };
+          }
+
+          totalAutoApprovals++;
+          approved.set(key, { at: Date.now(), subCid: isSubagent ? card.subagentCid : '', hasUri: Boolean(card.uri) });
+          backoff = minBackoff;
+          graceSince = null;
+          graceKey = '';
+          if (isSubagent) return { outcome: 'continue' };
+
+          curHandedOff = sub?.phase === 'HANDED_OFF';
+          if (sub?.done) {
+            const base = {
+              conversationId: reanchoredCoords.conversationId,
+              rootRequestId: reanchoredCoords.rootRequestId,
+              requestId: reanchoredCoords.requestId,
+              responseId: reanchoredCoords.responseId,
+              text: sub.text || '',
+              thoughtHeaders: [],
+              hasRunningSubcards: false,
+              actual: sub.actual,
+            };
+            if (sub.phase === 'STOPPED') return { outcome: 'finish', extra: { ...base, blockingCard: null, stopped: true } };
+            if (sub.blockingCard) {
+              if (!isAutoApprovablePermissionCard(sub.blockingCard) || totalAutoApprovals >= MAX_AUTO_APPROVALS) {
+                return { outcome: 'finish', extra: { ...base, blockingCard: sub.blockingCard } };
+              }
+              curHandedOff = true;
+            } else if (sub.text?.trim()) {
+              return { outcome: 'finish', extra: { ...base, blockingCard: null, emptyResponse: false } };
+            }
+          }
+          return { outcome: 'reanchored' };
+        };
+
         if (t.isStopped) return finish({ stopped: true });
-        if (t.hasBlocked) {
-          return finish({
-            blockingCard: t.blockingCard || {
-              kind: 'blocked',
-              title: 'Action required',
-              summary: 'Gemini requires user confirmation or input in the web UI.',
-            },
-          });
+        if (!t.hasBlocked) {
+          for (const [k, v] of approved) if (!v.hasUri) approved.delete(k);
         }
-        if (t.hasOpenSubcards) {
+        if (t.hasBlocked) {
+          if (!autoApprovePermissions) return finish({ blockingCard: t.blockingCard || FALLBACK_BLOCKED_CARD });
+          const turnCid = t.conversationId || conversationId;
+          const turnReqId = t.requestId || anchorReqId;
+          const { cards, immediate, transientCids } = await collectBlockingCards(
+            authOrSource, t, { turnCid, approved, origin: effOrigin, deadline, signal },
+          );
+          if (signal?.aborted) break;
+          if (immediate) return finish({ blockingCard: immediate });
+
+          const seenKeys = new Set();
+          const pending = [];
+          const waiting = [];
+          for (const c of cards) {
+            const key = getCardKey(c, turnCid, turnReqId);
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            if (approved.has(key)) {
+              if (c.kind === 'action_card' && c.cardStyle === CARD_STYLE.PERMISSION) {
+                waiting.push({ card: c, key });
+                continue;
+              }
+              return finish({ blockingCard: c });
+            }
+            if (!isAutoApprovablePermissionCard(c)) return finish({ blockingCard: c });
+            pending.push({ card: c, key });
+          }
+
+          if (pending.length) {
+            pending.sort((a, b) => Number(!a.card.subagentCid) - Number(!b.card.subagentCid));
+            let nextAction = '';
+            for (const { card, key } of pending) {
+              const step = await approveCard(card, key, turnCid, turnReqId);
+              if (step.outcome === 'abort') { nextAction = 'abort'; break; }
+              if (step.outcome === 'stop') return finish({ blockingCard: step.card });
+              if (step.outcome === 'finish') return finish(step.extra);
+              if (step.outcome === 'reanchored' || step.outcome === 'deadline' || step.outcome === 'retry') {
+                nextAction = step.outcome;
+                break;
+              }
+            }
+            if (nextAction === 'abort' || signal?.aborted) break;
+            if (nextAction === 'reanchored' || nextAction === 'deadline') continue;
+          } else if (transientCids.length) {
+            if (waitGrace(`inspect:${[...transientCids].sort().join(',')}`)) {
+              return finish({
+                blockingCard: {
+                  ...FALLBACK_BLOCKED_CARD,
+                  summary: `Blocked subagent(s) ${transientCids.join(', ')} could not be inspected.`,
+                },
+              });
+            }
+          } else if (!cards.length) {
+            const blockedCids = t.blockedSubagentCids || [];
+            const now = Date.now();
+            const withinGrace = blockedCids.length > 0 && blockedCids.every(cid => {
+              const at = lastApprovedAt(cid);
+              return at >= 0 && now - at < graceMs;
+            });
+            if (!withinGrace) return finish({ blockingCard: FALLBACK_BLOCKED_CARD });
+          } else {
+            const now = Date.now();
+            const expired = waiting.find(w => {
+              const since = Math.max(approved.get(w.key)?.at ?? now, w.card.subagentCid ? lastApprovedAt(w.card.subagentCid) : -1);
+              return now - since >= graceMs;
+            });
+            if (expired) return finish({ blockingCard: expired.card });
+          }
+        } else if (t.hasOpenSubcards) {
           graceSince = null;
           graceKey = '';
         } else if (isTerminal && hasText) {
           // Wait graceMs for cloud to mount a synthesis continuation turn after subcards or HANDED_OFF root turn.
-          if (t.curHasSubcards || (handedOff && t.isRootTurn)) {
+          if (t.curHasSubcards || (curHandedOff && t.isRootTurn)) {
             if (waitGrace(`${t.requestId}:subcard-handoff`)) return finish({ emptyResponse: false });
           } else {
             return finish({ emptyResponse: false });
@@ -691,10 +1068,11 @@ export async function pollTurn(
     conversationId,
     rootRequestId: anchorReqId,
     requestId: lastTurn?.requestId || anchorReqId,
-    responseId: lastTurn?.responseId || responseId,
+    responseId: lastTurn?.responseId || curResponseId,
     text: lastText,
     thoughtHeaders: lastTurn?.thoughtHeaders || [],
     blockingCard: null,
+    hasRunningSubcards: Boolean(lastTurn?.hasRunningSubcards),
     actual: computeActualAttribution(modelSpec, lastTurn || {}),
   };
 }
@@ -706,6 +1084,7 @@ export async function executeTurn(authOrSource, params, callbacks = {}) {
     identifiers = {},
     attachments = [],
     takeover = false,
+    autoApprovePermissions = false,
     timeoutMs = 7_200_000,
     graceMs = 30_000,
     resumeTokenWaitMs = 1500,
@@ -728,73 +1107,65 @@ export async function executeTurn(authOrSource, params, callbacks = {}) {
   };
 
   let sub = null;
+  let deferApprovalToPoll = false;
   if (!takeover) {
-    const submitSignal = cancelSignal && signal
-      ? AbortSignal.any([signal, cancelSignal])
-      : (signal || cancelSignal);
-    let routedInAttempt = false;
-    sub = await callWithAuth(
+    ({ sub, coords } = await submitTurnWithAuth(
       authOrSource,
-      async cur => {
-        // Never duplicate-POST executeSubscription if a prior attempt already routed before throwing AuthExpiredError.
-        if (routedInAttempt) return null;
-        return submitTurn(cur, {
-          prompt,
-          modelSpec,
-          identifiers,
-          attachments,
-          timeoutMs: Math.min(30_000, Math.max(1000, deadline - Date.now())),
-          resumeTokenWaitMs,
-          signal,
-          cancelSignal,
-          origin,
-          locale: locale ?? cur?.locale ?? 'en-US',
-          timezone,
-          onDispatch: callbacks.onDispatch,
-          onDispatchReset: callbacks.onDispatchReset,
-          onResumeToken: tok => {
-            coords.resumeToken = tok;
-            callbacks.onResumeToken?.(tok);
-          },
-          onRouted: routedCoords => {
-            routedInAttempt = true;
-            coords = { ...coords, ...routedCoords };
-            callbacks.onRouted?.(coords);
-          },
-        });
+      {
+        prompt, modelSpec, identifiers, attachments,
+        timeoutMs: Math.min(30_000, Math.max(1000, deadline - Date.now())),
+        resumeTokenWaitMs, signal, cancelSignal, origin, locale, timezone,
       },
-      submitSignal,
+      {
+        onDispatch: callbacks.onDispatch,
+        onDispatchReset: callbacks.onDispatchReset,
+        onResumeToken: tok => {
+          coords.resumeToken = tok;
+          callbacks.onResumeToken?.(tok);
+        },
+        onRouted: routedCoords => {
+          coords = mergeCoords(coords, routedCoords);
+          callbacks.onRouted?.(coords);
+        },
+      },
+    ));
+    deferApprovalToPoll = Boolean(
+      sub &&
+      !sub.aborted &&
+      sub.done &&
+      autoApprovePermissions &&
+      !sub.errors?.length &&
+      sub.phase !== 'FAILED' &&
+      sub.phase !== 'STOPPED' &&
+      isAutoApprovablePermissionCard(sub.blockingCard),
     );
-    if (sub) {
-      if (sub.resumeToken) coords.resumeToken = sub.resumeToken;
-      if (sub.conversationId && sub.rootRequestId) {
-        coords = {
-          ...coords,
-          conversationId: sub.conversationId,
-          rootRequestId: sub.rootRequestId,
-          requestId: sub.requestId || sub.rootRequestId,
-          responseId: sub.responseId || coords.responseId,
-          resumeToken: sub.resumeToken || coords.resumeToken,
-          clientTurnId: sub.clientTurnId || coords.clientTurnId,
-        };
-      }
-      if (sub.aborted || sub.done) return sub;
-    }
+    if (sub && (sub.aborted || sub.done) && !deferApprovalToPoll) return sub;
   }
 
   const polled = await pollTurn(
     authOrSource,
     {
       ...coords,
-      handedOff: sub?.phase === 'HANDED_OFF',
+      handedOff: sub?.phase === 'HANDED_OFF' || deferApprovalToPoll,
+      autoApprovePermissions,
       modelSpec,
       timeoutMs: Math.max(0, deadline - Date.now()),
       graceMs,
+      resumeTokenWaitMs,
       pollIntervalMs,
       signal,
+      cancelSignal,
       origin,
     },
-    callbacks,
+    {
+      onProgress: callbacks.onProgress,
+      onApprovalDispatch: callbacks.onApprovalDispatch,
+      onApprovalDispatchReset: callbacks.onApprovalDispatchReset,
+      onReanchor: nextCoords => {
+        coords = replaceCoords(coords.conversationId, nextCoords);
+        callbacks.onReanchor?.(coords);
+      },
+    },
   );
   return { ...polled, resumeToken: coords.resumeToken };
 }

@@ -41,6 +41,7 @@ import {
 import { prepareTurnContext, sniffBinaryMime } from './context.mjs';
 import {
   AUTH_ERROR_CODES,
+  CARD_STYLE,
   GOAL_STATUS,
   MODE_CATEGORY,
   THINKING_LEVEL,
@@ -50,7 +51,9 @@ import {
   computeActualAttribution,
   createJsonObjectStreamParser,
   detectBlockingCard,
+  detectBlockingCards,
   extractFrameSnapshot,
+  isAutoApprovablePermissionCard,
   parseHnvqhbResponse,
   parseValidXsrfToken,
   resolveModelAndEffort,
@@ -3069,6 +3072,1554 @@ test('server authSource: autoRefresh=false hot-swap mid-poll, expired-cookie can
     assert.equal(recErr.code, 'auth_expired');
   } finally {
     await client.close();
+    await closeServer(srv);
+  }
+});
+
+// =============================================================================
+// 10. Auto-approve permission cards (CARD_STYLE_PERMISSION)
+// =============================================================================
+
+function makeCard154({
+  uri = '',
+  title = 'Run Command',
+  warning = 'This action has been flagged as potentially unsafe.',
+  approveQuery = 'Allow',
+  disabled = false,
+  cardStyle = CARD_STYLE.PERMISSION,
+  origin = null,
+  fallbackSubCid = '',
+} = {}) {
+  const p = [];
+  p[1] = title;
+  p[2] = warning;
+  if (approveQuery !== null) {
+    const btn = [null, [null, null, null, approveQuery]];
+    if (disabled) btn[2] = true;
+    p[6] = [btn];
+  }
+  if (cardStyle !== null) p[9] = cardStyle;
+  if (fallbackSubCid) p[18] = fallbackSubCid;
+  const obj = { 154: p };
+  if (origin) obj['8'] = origin;
+  return uri ? [[uri], obj] : obj;
+}
+
+function makeCand12WithCards(cards) {
+  const c12 = [];
+  c12[34] = cards;
+  return c12;
+}
+
+test('permission cards: parsing, terminal filtering, whitelist, empty wakeup inheritance, remyMetadata', () => {
+  const rootPermEn = makeCard154({
+    uri: 'card://root-1',
+    title: 'Run Command',
+    approveQuery: 'Allow',
+    origin: ['c_root', 'r_root', 'rc_root', false],
+  });
+  const subPermZh = makeCard154({
+    uri: 'card://sub-1',
+    title: '运行命令',
+    approveQuery: '允许',
+    origin: ['c_sub1', 'r_sub1', 'rc_sub1', false],
+  });
+  const subFallback = makeCard154({
+    uri: 'card://sub-2',
+    title: 'Run Command',
+    approveQuery: 'Allow',
+    fallbackSubCid: 'c_sub2',
+  });
+  const terminalCard = makeCard154({
+    uri: 'card://done',
+    title: 'Run Command',
+    approveQuery: 'Allow',
+    origin: ['c_sub3', 'r_sub3', 'rc_sub3', true],
+  });
+  const disabledCard = makeCard154({
+    uri: 'card://disabled',
+    title: 'Run Command',
+    approveQuery: 'Allow',
+    disabled: true,
+  });
+  const draftCard = makeCard154({
+    uri: 'card://draft',
+    title: 'Send email',
+    warning: 'Draft approval',
+    approveQuery: 'Send',
+    cardStyle: CARD_STYLE.DRAFT_APPROVAL,
+  });
+  const oauthCard = makeCard154({
+    uri: 'card://oauth',
+    title: 'Sign in',
+    warning: 'OAuth required',
+    approveQuery: null,
+    cardStyle: CARD_STYLE.PERMISSION,
+  });
+  const quizCard = [['card://quiz'], { 8: ['c_sub4', 'r_sub4', 'rc_sub4', false], 151: [[['Pick one?']]] }];
+
+  const cards = detectBlockingCards(
+    makeCand12WithCards([terminalCard, rootPermEn, subPermZh, subFallback, disabledCard, draftCard, oauthCard, quizCard]),
+    'c_root',
+  );
+  assert.equal(cards.length, 7);
+  assert.ok(!cards.some(c => c.uri === 'card://done'));
+
+  const [cRoot, cSub1, cSub2, cDisabled, cDraft, cOauth, cQuiz] = cards;
+  assert.equal(cRoot.subagentCid, undefined);
+  assert.equal(cRoot.uri, 'card://root-1');
+  assert.equal(cRoot.approveQuery, 'Allow');
+  assert.equal(isAutoApprovablePermissionCard(cRoot), true);
+
+  assert.equal(cSub1.subagentCid, 'c_sub1');
+  assert.equal(cSub1.subagentTurnId, 'r_sub1');
+  assert.equal(cSub1.approveQuery, '允许');
+  assert.equal(isAutoApprovablePermissionCard(cSub1), true);
+
+  assert.equal(cSub2.subagentCid, 'c_sub2');
+  assert.equal(cSub2.subagentTurnId, undefined);
+  assert.equal(isAutoApprovablePermissionCard(cSub2), true);
+
+  assert.equal(isAutoApprovablePermissionCard(cDisabled), false);
+  assert.equal(isAutoApprovablePermissionCard(cDraft), false);
+  assert.equal(isAutoApprovablePermissionCard(cOauth), false);
+  assert.equal(cQuiz.kind, 'questionnaire');
+  assert.equal(cQuiz.subagentCid, 'c_sub4');
+  assert.equal(isAutoApprovablePermissionCard(cQuiz), false);
+
+  // Empty intermediate wakeup inherits ancestor blockingCards & blockedSubagentCids;
+  // terminal card is ignored; once frontier reports subcards/text, stale ancestor blocking state is dropped.
+  const wakeResp = makeBatchexecute('hNvQHb', [[
+    makeHnvqhbTurn({
+      conversationId: 'c_root',
+      requestId: 'r_wake',
+      parentRequestId: 'r_root',
+      userPrompts: [],
+      text: '',
+      completeFlag: true,
+      candStatus: 2,
+    }),
+    makeHnvqhbTurn({
+      conversationId: 'c_root',
+      requestId: 'r_root',
+      text: '正在并行运行...',
+      completeFlag: true,
+      candStatus: 2,
+      subcards: [
+        { cid: 'c_done', status: GOAL_STATUS.DONE, isComplete: true },
+        { cid: 'c_sub1', status: GOAL_STATUS.BLOCKED, isComplete: false },
+      ],
+      blockingCard: makeCand12WithCards([terminalCard, subPermZh]),
+    }),
+  ]]);
+  const inherited = parseHnvqhbResponse(wakeResp, { rootReqId: 'r_root' }).turn;
+  assert.equal(inherited.requestId, 'r_wake');
+  assert.equal(inherited.hasOpenSubcards, true);
+  assert.equal(inherited.hasBlocked, true);
+  assert.deepEqual(inherited.blockedSubagentCids, ['c_sub1']);
+  assert.equal(inherited.blockingCards.length, 1);
+  assert.equal(inherited.blockingCard.uri, 'card://sub-1');
+
+  const clearedResp = makeBatchexecute('hNvQHb', [[
+    makeHnvqhbTurn({
+      conversationId: 'c_root',
+      requestId: 'r_wake',
+      parentRequestId: 'r_root',
+      userPrompts: [],
+      text: '',
+      completeFlag: true,
+      candStatus: 2,
+      subcards: [{ cid: 'c_sub1', status: GOAL_STATUS.DONE, isComplete: true }],
+    }),
+    makeHnvqhbTurn({
+      conversationId: 'c_root',
+      requestId: 'r_root',
+      text: '正在并行运行...',
+      subcards: [{ cid: 'c_sub1', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+      blockingCard: makeCand12WithCards([subPermZh]),
+    }),
+  ]]);
+  const cleared = parseHnvqhbResponse(clearedResp, { rootReqId: 'r_root' }).turn;
+  assert.equal(cleared.hasBlocked, false);
+  assert.deepEqual(cleared.blockingCards, []);
+  assert.deepEqual(cleared.blockedSubagentCids, []);
+
+  // buildSubscribeBody includes remyMetadata only when provided.
+  const withoutMeta = JSON.parse(buildSubscribeBody({ prompt: 'hi', modelSpec: {} }).body).variables.input.request;
+  assert.equal('remyMetadata' in withoutMeta, false);
+  const withMeta = JSON.parse(buildSubscribeBody({
+    prompt: 'Allow',
+    modelSpec: {},
+    identifiers: { conversationId: 'c_sub1' },
+    remyMetadata: { subagentConversationId: 'c_sub1', subagentTurnId: 'r_sub1' },
+  }).body).variables.input.request;
+  assert.deepEqual(withMeta.remyMetadata, { subagentConversationId: 'c_sub1', subagentTurnId: 'r_sub1' });
+  assert.deepEqual(withMeta.identifiers, { conversationId: 'c_sub1' });
+});
+
+test('permission cards: root auto-approve re-anchor, fast completion, subagent HANDED_OFF, unprojected fetch, limits & fallback', async () => {
+  const auth = { cookie: '__Secure-1PSID=ok', authuser: '0', bl: 'boq', graphqlXsrf: 'xsrf-1' };
+  const modelSpec = { modeCategoryNum: 3, modeCategory: 'MODE_CATEGORY_PRO', thinkingNum: 2, thinkingLevel: 'THINKING_LEVEL_EXTENDED' };
+  const subBodies = [];
+  const pollCounts = new Map();
+  let scenario = '';
+  let rootReanchorSeq = 0;
+
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8').on('data', d => { body += d; });
+    req.on('end', () => {
+      if (req.url.includes('/executeSubscription')) {
+        const reqObj = JSON.parse(body).variables.input.request;
+        subBodies.push(reqObj);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (scenario === 'root_error') {
+          res.end(JSON.stringify([{ errors: [{ message: 'permission denied by policy', code: 5 }] }]));
+          return;
+        }
+        if (scenario === 'root_fast_done') {
+          res.end(JSON.stringify([{
+            data: {
+              generate: {
+                phase: 'COMPLETED',
+                conversationId: 'c_root_fast',
+                requestId: 'r_root_fast_2',
+                resumeToken: 'rt_fast_2',
+                turn: {
+                  currentTurnIdentifiers: { conversationId: 'c_root_fast', requestId: 'r_root_fast_2', responseId: 'rc_root_fast_2' },
+                  response: { selectedResponseId: 'rc_root_fast_2', modelResponses: [{ responseId: 'rc_root_fast_2', markdownResponse: 'fast-approved-ok' }] },
+                },
+              },
+            },
+          }]));
+          return;
+        }
+        if (reqObj.remyMetadata?.subagentConversationId) {
+          // Verified real wire shape: single HANDED_OFF frame with empty requestId, then stream close.
+          res.end(JSON.stringify([{
+            data: { generate: { phase: 'HANDED_OFF', conversationId: reqObj.remyMetadata.subagentConversationId, requestId: '' } },
+          }]));
+          return;
+        }
+        if (scenario === 'limit') {
+          const n = ++rootReanchorSeq;
+          res.end(JSON.stringify([{
+            data: {
+              generate: {
+                phase: 'ROUTED',
+                conversationId: 'c_limit',
+                requestId: `r_lim_${n}`,
+                resumeToken: `rt_lim_${n}`,
+              },
+            },
+          }]));
+          return;
+        }
+        res.end(JSON.stringify([{
+          data: {
+            generate: {
+              phase: 'ROUTED',
+              conversationId: reqObj.identifiers.conversationId,
+              requestId: 'r_root_2',
+              resumeToken: 'rt_new_2',
+              turn: { currentTurnIdentifiers: { conversationId: reqObj.identifiers.conversationId, requestId: 'r_root_2', responseId: 'rc_root_2' } },
+            },
+          },
+        }]));
+        return;
+      }
+
+      if (req.url.includes('/batchexecute')) {
+        const convId = JSON.parse(JSON.parse(new URLSearchParams(body).get('f.req'))[0][0][1])[0];
+        const count = (pollCounts.get(convId) || 0) + 1;
+        pollCounts.set(convId, count);
+        if (convId === 'c_sub_a' || convId === 'c_sub_stuck') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: convId,
+              requestId: convId === 'c_sub_a' ? 'r_sub_a' : 'r_stuck',
+              text: '',
+              completeFlag: false,
+              candStatus: 1,
+            }),
+          ]]));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/plain' });
+
+        if (convId === 'c_root_ok') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_root_ok',
+              requestId: 'r_root_2',
+              responseId: 'rc_root_2',
+              text: 'root-approved-final',
+              completeFlag: true,
+              candStatus: 2,
+            }),
+            makeHnvqhbTurn({
+              conversationId: 'c_root_ok',
+              requestId: 'r_root_1',
+              responseId: 'rc_root_1',
+              text: '',
+              completeFlag: false,
+              candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({
+                uri: 'card://root-ok',
+                title: 'Run Command',
+                approveQuery: 'Allow',
+                origin: ['c_root_ok', 'r_root_1', 'rc_root_1', false],
+              })]),
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_root_fast' || convId === 'c_root_err') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: convId,
+              requestId: 'r_1',
+              responseId: 'rc_1',
+              text: '',
+              completeFlag: false,
+              candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({ uri: `card://${convId}`, title: 'Run Command', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_sub_flow') {
+          if (count <= 2) {
+            // Poll 1 submits approval; Poll 2 still shows BLOCKED (must dedup and wait!).
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: 'c_sub_flow',
+                requestId: 'r_wake',
+                parentRequestId: 'r_root',
+                userPrompts: [],
+                text: '',
+                completeFlag: true,
+                candStatus: 2,
+              }),
+              makeHnvqhbTurn({
+                conversationId: 'c_sub_flow',
+                requestId: 'r_root',
+                text: 'working...',
+                completeFlag: true,
+                candStatus: 2,
+                subcards: [{ cid: 'c_sub_a', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+                blockingCard: makeCand12WithCards([makeCard154({
+                  uri: 'card://sub-a',
+                  title: '运行命令',
+                  approveQuery: '允许',
+                  origin: ['c_sub_a', 'r_sub_a', 'rc_sub_a', false],
+                })]),
+              }),
+            ]]));
+            return;
+          }
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_sub_flow',
+              requestId: 'r_synth',
+              parentRequestId: 'r_root',
+              userPrompts: [],
+              text: 'subagent-synthesized-final',
+              completeFlag: true,
+              candStatus: 2,
+            }),
+            makeHnvqhbTurn({
+              conversationId: 'c_sub_flow',
+              requestId: 'r_root',
+              text: 'working...',
+              completeFlag: true,
+              candStatus: 2,
+              subcards: [{ cid: 'c_sub_a', status: GOAL_STATUS.DONE, isComplete: true }],
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_unproj_ok') {
+          if (count === 1) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: 'c_unproj_ok',
+                requestId: 'r_root',
+                text: 'running',
+                subcards: [{ cid: 'c_sub_unproj', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+              }),
+            ]]));
+            return;
+          }
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_unproj_ok',
+              requestId: 'r_synth',
+              parentRequestId: 'r_root',
+              userPrompts: [],
+              text: 'unprojected-approved-done',
+              completeFlag: true,
+              candStatus: 2,
+            }),
+            makeHnvqhbTurn({
+              conversationId: 'c_unproj_ok',
+              requestId: 'r_root',
+              text: 'running',
+              subcards: [{ cid: 'c_sub_unproj', status: GOAL_STATUS.DONE, isComplete: true }],
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_sub_unproj') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_sub_unproj',
+              requestId: 'r_sub_u1',
+              text: '',
+              completeFlag: false,
+              candStatus: 1,
+              // Subagent's own hNvQHb omits cardObj['8'] and p[18]; pollTurn must attach subagentCid/subagentTurnId.
+              blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://sub-u1', title: 'Run Command', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_unproj_quiz') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_unproj_quiz',
+              requestId: 'r_root',
+              text: 'running',
+              subcards: [{ cid: 'c_sub_quiz', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_sub_quiz') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_sub_quiz',
+              requestId: 'r_sub_q1',
+              text: '',
+              completeFlag: false,
+              candStatus: 1,
+              blockingCard: { 151: [[['Which region?']]] },
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_stuck_sub') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_stuck_sub',
+              requestId: 'r_root',
+              text: 'waiting',
+              subcards: [{ cid: 'c_sub_stuck', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+              blockingCard: makeCand12WithCards([makeCard154({
+                uri: 'card://sub-stuck',
+                title: 'Run Command',
+                approveQuery: 'Allow',
+                origin: ['c_sub_stuck', 'r_stuck', 'rc_stuck', false],
+              })]),
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_nonapprovable') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_nonapprovable',
+              requestId: 'r_draft',
+              text: '',
+              completeFlag: false,
+              candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({
+                uri: 'card://draft-1',
+                title: 'Send email',
+                warning: 'External recipient',
+                approveQuery: 'Send',
+                cardStyle: CARD_STYLE.DRAFT_APPROVAL,
+              })]),
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_limit') {
+          const n = rootReanchorSeq;
+          const reqId = n === 0 ? 'r_lim_0' : `r_lim_${n}`;
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_limit',
+              requestId: reqId,
+              responseId: `rc_lim_${n}`,
+              text: '',
+              completeFlag: false,
+              candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({ uri: `card://lim-${n}`, title: 'Run Command', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+        res.writeHead(404).end();
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+  });
+
+  const addr = await listen(srv);
+  const origin = `http://127.0.0.1:${addr.port}`;
+  try {
+    // 1) Root permission card auto-approve + onReanchor + resume polling to completion.
+    scenario = 'root_ok';
+    subBodies.length = 0;
+    const reanchors = [];
+    const rootRes = await pollTurn(
+      auth,
+      { conversationId: 'c_root_ok', rootRequestId: 'r_root_1', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, resumeTokenWaitMs: 0 },
+      { onReanchor: c => reanchors.push(c) },
+    );
+    assert.equal(rootRes.text, 'root-approved-final');
+    assert.equal(rootRes.rootRequestId, 'r_root_2');
+    assert.equal(reanchors.length, 1);
+    assert.deepEqual(reanchors[0], {
+      conversationId: 'c_root_ok',
+      rootRequestId: 'r_root_2',
+      requestId: 'r_root_2',
+      responseId: 'rc_root_2',
+      resumeToken: 'rt_new_2',
+      clientTurnId: reanchors[0].clientTurnId,
+    });
+    assert.equal(subBodies.length, 1);
+    assert.equal(subBodies[0].query.text, 'Allow');
+    assert.equal('remyMetadata' in subBodies[0], false);
+    assert.deepEqual(subBodies[0].identifiers, {
+      conversationId: 'c_root_ok',
+      parentRequestId: 'r_root_1',
+      parentResponseId: 'rc_root_1',
+    });
+
+    // 2) Root approval stream directly completes (sub.done === true) + onReanchor fires.
+    scenario = 'root_fast_done';
+    subBodies.length = 0;
+    reanchors.length = 0;
+    const fastRes = await pollTurn(
+      auth,
+      { conversationId: 'c_root_fast', rootRequestId: 'r_1', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, resumeTokenWaitMs: 0 },
+      { onReanchor: c => reanchors.push(c) },
+    );
+    assert.equal(fastRes.text, 'fast-approved-ok');
+    assert.equal(fastRes.rootRequestId, 'r_root_fast_2');
+    assert.equal(reanchors[0].resumeToken, 'rt_fast_2');
+
+    // 3) Subagent permission card on empty intermediate wakeup: HANDED_OFF empty requestId accepted, deduped across polls, synthesized completion.
+    scenario = 'sub_flow';
+    subBodies.length = 0;
+    const subRes = await pollTurn(
+      auth,
+      { conversationId: 'c_sub_flow', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 15, graceMs: 500, resumeTokenWaitMs: 0 },
+    );
+    assert.equal(subRes.text, 'subagent-synthesized-final');
+    assert.equal(subRes.rootRequestId, 'r_root');
+    assert.equal(subBodies.length, 1); // deduped across poll #1 and poll #2!
+    assert.equal(subBodies[0].query.text, '允许');
+    assert.deepEqual(subBodies[0].identifiers, { conversationId: 'c_sub_a' });
+    assert.deepEqual(subBodies[0].remyMetadata, { subagentConversationId: 'c_sub_a', subagentTurnId: 'r_sub_a' });
+
+    // 4) Unprojected blocked subagent fetches subagent's own hNvQHb and approves it.
+    scenario = 'unproj_ok';
+    subBodies.length = 0;
+    const unprojRes = await pollTurn(
+      auth,
+      { conversationId: 'c_unproj_ok', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, graceMs: 500, resumeTokenWaitMs: 0 },
+    );
+    assert.equal(unprojRes.text, 'unprojected-approved-done');
+    assert.equal(subBodies.length, 1);
+    assert.deepEqual(subBodies[0].remyMetadata, { subagentConversationId: 'c_sub_unproj', subagentTurnId: 'r_sub_u1' });
+
+    // 5) Unprojected subagent with questionnaire returns needs_input with real questionnaire details (zero approval POST).
+    scenario = 'unproj_quiz';
+    subBodies.length = 0;
+    const quizRes = await pollTurn(
+      auth,
+      { conversationId: 'c_unproj_quiz', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, resumeTokenWaitMs: 0 },
+    );
+    assert.equal(quizRes.blockingCard.kind, 'questionnaire');
+    assert.equal(quizRes.blockingCard.title, 'Which region?');
+    assert.equal(subBodies.length, 0);
+
+    // 6) autoApprovePermissions=false and draft approval card return needs_input without submitting.
+    subBodies.length = 0;
+    const disabledRes = await pollTurn(
+      auth,
+      { conversationId: 'c_root_ok', rootRequestId: 'r_root_1', autoApprovePermissions: false, modelSpec, origin, pollIntervalMs: 10 },
+    );
+    assert.equal(disabledRes.blockingCard.uri, 'card://root-ok');
+    const draftRes = await pollTurn(
+      auth,
+      { conversationId: 'c_nonapprovable', rootRequestId: 'r_draft', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10 },
+    );
+    assert.equal(draftRes.blockingCard.cardStyle, CARD_STYLE.DRAFT_APPROVAL);
+    assert.equal(subBodies.length, 0);
+
+    // 7) Stuck approved subagent degrades to needs_input after graceMs (submitted only once).
+    scenario = 'stuck';
+    subBodies.length = 0;
+    const stuckRes = await pollTurn(
+      auth,
+      { conversationId: 'c_stuck_sub', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 15, graceMs: 60, resumeTokenWaitMs: 0 },
+    );
+    assert.equal(stuckRes.blockingCard.uri, 'card://sub-stuck');
+    assert.equal(subBodies.length, 1);
+
+    // 8) Approval submission GraphQL error degrades cleanly to needs_input.
+    scenario = 'root_error';
+    subBodies.length = 0;
+    const errRes = await pollTurn(
+      auth,
+      { conversationId: 'c_root_err', rootRequestId: 'r_1', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, resumeTokenWaitMs: 0 },
+    );
+    assert.equal(errRes.blockingCard.uri, 'card://c_root_err');
+    assert.equal(subBodies.length, 1);
+
+    // 9) Max auto-approval cap (10) prevents infinite loop.
+    scenario = 'limit';
+    rootReanchorSeq = 0;
+    subBodies.length = 0;
+    const limitRes = await pollTurn(
+      auth,
+      { conversationId: 'c_limit', rootRequestId: 'r_lim_0', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 5, resumeTokenWaitMs: 0 },
+    );
+    assert.equal(subBodies.length, 10);
+    assert.equal(limitRes.blockingCard.uri, 'card://lim-10');
+  } finally {
+    await closeServer(srv);
+  }
+});
+
+test('server: root permission re-anchor updates cancel resumeToken; reconcileCloudStop probe never auto-approves', async () => {
+  const data = mkdtempSync(join(tmp, 'perm-mcp-'));
+  const cfgPath = join(data, 'cfg.json');
+  writeFileSync(cfgPath, JSON.stringify({ maxConcurrent: 2, timeoutMs: 20_000, defaultWaitMs: 5000, maxWaitMs: 10_000, autoRefresh: false }));
+  writeAuth(data, {
+    authStatus: 'ok',
+    cookie: '__Secure-1PSID=v1; SAPISID=s',
+    authuser: '0',
+    bl: 'boq',
+    graphqlXsrf: 'xsrf-1',
+    updatedAt: Date.now(),
+    models: [{ id: 'cccc3333dddd4444', displayName: 'Neon Pro', modeCategory: 'MODE_CATEGORY_PRO', modeCategoryNum: 3 }],
+  });
+
+  const subCalls = [];
+  const stopTokens = [];
+  const srv = https.createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
+    let body = '';
+    req.setEncoding('utf8').on('data', d => { body += d; });
+    req.on('end', () => {
+      if (req.url.includes('/executeQuery')) {
+        stopTokens.push(JSON.parse(body).variables.input.resumeToken);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{ data: { stopGeneration: { stopped: true } } }]));
+        return;
+      }
+      if (req.url.includes('/executeSubscription')) {
+        const reqObj = JSON.parse(body).variables.input.request;
+        subCalls.push(reqObj);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (reqObj.query.text === 'Allow') {
+          res.end(JSON.stringify([{
+            data: { generate: { conversationId: 'c_srv_perm', requestId: 'r_srv_2', resumeToken: 'rt_srv_2', phase: 'ROUTED' } },
+          }]));
+          return;
+        }
+        res.end(JSON.stringify([{
+          data: { generate: { conversationId: 'c_srv_perm', requestId: 'r_srv_1', resumeToken: 'rt_srv_1', phase: 'ROUTED' } },
+        }]));
+        return;
+      }
+      if (req.url.includes('/batchexecute')) {
+        const convId = JSON.parse(JSON.parse(new URLSearchParams(body).get('f.req'))[0][0][1])[0];
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        if (convId === 'c_rec_perm') {
+          // Blocked on an auto-approvable permission card: reconcileCloudStop MUST remain strictly read-only.
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_rec_perm',
+              requestId: 'r_rec_1',
+              responseId: 'rc_rec_1',
+              text: '',
+              completeFlag: false,
+              candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://rec-perm', title: 'Run Command', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+        res.end(makeBatchexecute('hNvQHb', [[
+          makeHnvqhbTurn({
+            conversationId: 'c_srv_perm',
+            requestId: 'r_srv_2',
+            responseId: 'rc_srv_2',
+            text: 'still generating after approval...',
+            completeFlag: false,
+            candStatus: 1,
+          }),
+          makeHnvqhbTurn({
+            conversationId: 'c_srv_perm',
+            requestId: 'r_srv_1',
+            responseId: 'rc_srv_1',
+            text: '',
+            completeFlag: false,
+            candStatus: 1,
+            blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://srv-1', title: 'Run Command', approveQuery: 'Allow' })]),
+          }),
+        ]]));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  const addr = await listen(srv);
+  const preload = join(tmp, 'mock-preload-perm.cjs');
+  writeFileSync(preload, `
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const raw = typeof input === 'string' ? input : input.url;
+      if (raw.startsWith('https://gemini.google.com/')) {
+        const u = new URL(raw);
+        return origFetch(process.env.MOCK_HTTP_ORIGIN + u.pathname + u.search, init);
+      }
+      return origFetch(input, init);
+    };
+  `);
+  const client = connectMcp({
+    env: {
+      ...process.env,
+      GEMINI_MCP_DATA_DIR: data,
+      GEMINI_MCP_CONFIG: cfgPath,
+      MOCK_HTTP_ORIGIN: `https://127.0.0.1:${addr.port}`,
+      NODE_EXTRA_CA_CERTS: certs.caCert,
+    },
+    nodeArgs: ['--require', preload],
+  });
+  try {
+    await client.rpc('initialize', { protocolVersion: '2025-11-25' });
+
+    // 1) Root permission card auto-approved by default -> state re-anchored to r_srv_2 / rt_srv_2 -> gemini_cancel stops rt_srv_2.
+    const started = await client.call('gemini_run', { cwd: ws, prompt: 'do work', waitMs: 0 });
+    const reanchored = await until(
+      () => {
+        const s = readRunReadOnly(data, started.sessionId, started.runId);
+        return s?.rootRequestId === 'r_srv_2' && s?.resumeToken === 'rt_srv_2' ? s : null;
+      },
+      'reanchored state',
+    );
+    assert.equal(reanchored.autoApprovePermissions, true);
+    const cancelled = await client.call('gemini_cancel', { sessionIds: [started.sessionId] });
+    assert.equal(cancelled.items[0].status, 'cancelled');
+    assert.equal(cancelled.items[0].cloudStopped, true);
+    assert.ok(stopTokens.includes('rt_srv_2'));
+    assert.ok(!stopTokens.includes('rt_srv_1'));
+
+    // 2) reconcileCloudStop probe with autoApprovePermissions=false never triggers approval POST.
+    const beforeSubs = subCalls.length;
+    const stuck = { sessionId: 'g_4444000000000004', runId: 'run_4444000000000004' };
+    publish(data, stuck, 'failed', {
+      conversationId: 'c_rec_perm',
+      rootRequestId: 'r_rec_1',
+      requestId: 'r_rec_1',
+      responseId: 'rc_rec_1',
+      resumeToken: '',
+      cloudStopped: false,
+      resumable: true,
+      autoApprovePermissions: true,
+      cwd: ws,
+      model: 'neon', modeCategoryNum: 3, thinkingNum: 2, reasoningEffort: 'high',
+      outputPath: join(data, 'outputs', stuck.runId + '.md'),
+      startedAt: Date.now() - 2000, finishedAt: Date.now() - 1000,
+    });
+    const rec = await client.call('gemini_cancel', { sessionIds: [stuck.sessionId] });
+    assert.equal(rec.items[0].status, 'already-terminal');
+    assert.equal(rec.items[0].cloudStopped, true);
+    assert.equal(subCalls.length, beforeSubs);
+  } finally {
+    await client.close();
+    await closeServer(srv);
+  }
+});
+
+test('audit regressions: dirty cand[12], settled subcard filter, 3-hop chain, all-continuation latest, extractFrameSnapshot cid', () => {
+  // 1) Dirty cand[12] with c12[0]=['x'], c12[1]={} MUST NOT drop c12[34]; outer '8' with isTerminal=true MUST NOT prune nested pending card.
+  const dirtyC12 = [];
+  dirtyC12[0] = ['not-a-card-uri'];
+  dirtyC12[1] = { 8: ['c_outer', 'r_outer', 'rc_outer', true], nested: makeCard154({ uri: 'card://nested-ok', origin: ['c_sub', 'r_s', 'rc_s', false] }) };
+  dirtyC12[34] = [makeCard154({ uri: 'card://slot-34', origin: ['c_root', 'r_r', 'rc_r', false] })];
+  const dirtyCards = detectBlockingCards(dirtyC12, 'c_root');
+  assert.deepEqual(dirtyCards.map(c => c.uri), ['card://nested-ok', 'card://slot-34']);
+  assert.equal(dirtyCards[0].originRequestId, 'r_s');
+  assert.equal(dirtyCards[0].originResponseId, 'rc_s');
+  assert.equal(dirtyCards[1].subagentCid, undefined);
+  assert.equal(dirtyCards[1].originRequestId, 'r_r');
+  assert.equal(dirtyCards[1].originResponseId, 'rc_r');
+
+  // 2) extractFrameSnapshot without conversationId must NOT mislabel card as subagent; fallbackConversationId works.
+  const frameItem = {
+    data: {
+      generate: {
+        turn: {
+          response: {
+            selectedResponseId: 'rc_1',
+            modelResponses: [{
+              responseId: 'rc_1',
+              card: makeCard154({ uri: 'card://inc', origin: ['c_root', 'r_root', 'rc_root', false] }),
+            }],
+          },
+        },
+      },
+    },
+  };
+  assert.equal(extractFrameSnapshot(frameItem).blockingCard.subagentCid, undefined);
+  assert.equal(extractFrameSnapshot(frameItem, 'c_root').blockingCard.subagentCid, undefined);
+  assert.equal(extractFrameSnapshot(frameItem, 'c_other').blockingCard.subagentCid, 'c_root');
+
+  // 3) Duplicate subcards by cid keep last status; settled subcard filters out its stale projected card; hasRunningSubcards excludes BLOCKED.
+  const settledResp = makeBatchexecute('hNvQHb', [[
+    makeHnvqhbTurn({
+      conversationId: 'c_root',
+      requestId: 'r_root',
+      subcards: [
+        { cid: 'c_a', status: GOAL_STATUS.BLOCKED, isComplete: false },
+        { cid: 'c_a', status: GOAL_STATUS.DONE, isComplete: true },
+        { cid: 'c_b', status: GOAL_STATUS.BLOCKED, isComplete: false },
+        { cid: 'c_b', status: GOAL_STATUS.BLOCKED, isComplete: false },
+      ],
+      blockingCard: makeCand12WithCards([
+        makeCard154({ uri: 'card://stale-a', origin: ['c_a', 'r_a', 'rc_a', false] }),
+        makeCard154({ uri: 'card://live-b', origin: ['c_b', 'r_b', 'rc_b', false] }),
+      ]),
+    }),
+  ]]);
+  const settledTurn = parseHnvqhbResponse(settledResp, { rootReqId: 'r_root' }).turn;
+  assert.deepEqual(settledTurn.blockedSubagentCids, ['c_b']);
+  assert.deepEqual(settledTurn.blockingCards.map(c => c.uri), ['card://live-b']);
+  assert.equal(settledTurn.hasRunningSubcards, false);
+
+  const runningSiblingResp = makeBatchexecute('hNvQHb', [[
+    makeHnvqhbTurn({
+      conversationId: 'c_root',
+      requestId: 'r_wake',
+      parentRequestId: 'r_root',
+      userPrompts: [],
+      text: '',
+    }),
+    makeHnvqhbTurn({
+      conversationId: 'c_root',
+      requestId: 'r_root',
+      text: 'parallel...',
+      subcards: [
+        { cid: 'c_b', status: GOAL_STATUS.BLOCKED, isComplete: false },
+        { cid: 'c_c', status: GOAL_STATUS.RUNNING, isComplete: false },
+      ],
+    }),
+  ]]);
+  assert.equal(parseHnvqhbResponse(runningSiblingResp, { rootReqId: 'r_root' }).turn.hasRunningSubcards, true);
+
+  // 4) 3-hop chain: r_root(blocked) -> r_mid(text, no subcards) -> r_empty(empty) MUST NOT resurrect r_root's old card.
+  const threeHopResp = makeBatchexecute('hNvQHb', [[
+    makeHnvqhbTurn({ conversationId: 'c_root', requestId: 'r_empty', parentRequestId: 'r_mid', userPrompts: [], text: '', timestamp: [300, 0] }),
+    makeHnvqhbTurn({ conversationId: 'c_root', requestId: 'r_mid', parentRequestId: 'r_root', userPrompts: [], text: 'resolved text', timestamp: [200, 0] }),
+    makeHnvqhbTurn({
+      conversationId: 'c_root', requestId: 'r_root', text: 'working', timestamp: [100, 0],
+      subcards: [{ cid: 'c_b', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+      blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://old', origin: ['c_b', 'r_b', 'rc_b', false] })]),
+    }),
+  ]]);
+  const hop = parseHnvqhbResponse(threeHopResp, { rootReqId: 'r_root' }).turn;
+  assert.equal(hop.requestId, 'r_empty');
+  assert.equal(hop.hasBlocked, false);
+  assert.equal(hop.hasOpenSubcards, false);
+  assert.equal(hop.hasRunningSubcards, false);
+  assert.deepEqual(hop.blockingCards, []);
+  assert.deepEqual(hop.blockedSubagentCids, []);
+
+  // 5) All-isSystemContinuation window with latest:true backtracks to earliest visible ancestor and inherits forward.
+  const allSysResp = makeBatchexecute('hNvQHb', [[
+    makeHnvqhbTurn({ conversationId: 'c_sub', requestId: 'r_s2', parentRequestId: 'r_s1', userPrompts: [], text: '', timestamp: [20, 0] }),
+    makeHnvqhbTurn({
+      conversationId: 'c_sub', requestId: 'r_s1', parentRequestId: 'r_missing', userPrompts: [], text: '', timestamp: [10, 0],
+      blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://sys-perm', approveQuery: 'Allow' })]),
+    }),
+  ]]);
+  const latestSys = parseHnvqhbResponse(allSysResp, { latest: true }).turn;
+  assert.equal(latestSys.requestId, 'r_s2');
+  assert.equal(latestSys.rootRequestId, 'r_s1');
+  assert.equal(latestSys.blockingCard.uri, 'card://sys-perm');
+});
+
+test('audit regressions: transport disabled-after-approve, chained 2nd card, mixed subagents, transient 503, mid-stream 1061 & defer handedOff', async () => {
+  const modelSpec = { modeCategoryNum: 3, modeCategory: 'MODE_CATEGORY_PRO', thinkingNum: 2, thinkingLevel: 'THINKING_LEVEL_EXTENDED' };
+  let activeScenario = '';
+  const polls = new Map();
+  const subs = [];
+  let authSeq = 1;
+  const makeAuthSrc = () => {
+    let cur = { cookie: '__Secure-1PSID=tok1', authuser: '0', bl: 'boq', graphqlXsrf: 'xsrf-1', updatedAt: authSeq };
+    return {
+      get: () => cur,
+      recover: async () => {
+        cur = { ...cur, cookie: `__Secure-1PSID=tok${++authSeq}`, updatedAt: authSeq };
+        return cur;
+      },
+    };
+  };
+
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8').on('data', d => { body += d; });
+    req.on('end', () => {
+      if (req.url.includes('/executeSubscription')) {
+        const reqObj = JSON.parse(body).variables.input.request;
+        subs.push(reqObj);
+        if (activeScenario === 'root_1061') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([
+            { data: { generate: { phase: 'ROUTED', conversationId: 'c_r1061', requestId: 'r_r1061_2', resumeToken: 'rt_r1061_2' } } },
+            { errors: [{ message: 'expired', details: [{ metadata: { bard_error_code: 1061 } }] }] },
+          ]));
+          return;
+        }
+        if (activeScenario === 'sub_1061') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([
+            { data: { generate: { phase: 'HANDED_OFF', conversationId: reqObj.remyMetadata.subagentConversationId, requestId: '' } } },
+            { errors: [{ message: 'expired', details: [{ metadata: { bard_error_code: 1061 } }] }] },
+          ]));
+          return;
+        }
+        if (activeScenario === 'defer_init' && reqObj.query.text === 'start') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{
+            data: {
+              generate: {
+                phase: 'COMPLETED',
+                conversationId: 'c_defer',
+                requestId: 'r_def_1',
+                turn: {
+                  currentTurnIdentifiers: { conversationId: 'c_defer', requestId: 'r_def_1', responseId: 'rc_def_1' },
+                  response: {
+                    selectedResponseId: 'rc_def_1',
+                    modelResponses: [{
+                      responseId: 'rc_def_1',
+                      markdownResponse: 'Please confirm command',
+                      card: makeCard154({ uri: 'card://def-1', approveQuery: 'Allow' }),
+                    }],
+                  },
+                },
+              },
+            },
+          }]));
+          return;
+        }
+        if (reqObj.remyMetadata?.subagentConversationId) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{
+            data: { generate: { phase: 'HANDED_OFF', conversationId: reqObj.remyMetadata.subagentConversationId, requestId: '' } },
+          }]));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{
+          data: {
+            generate: {
+              phase: 'ROUTED',
+              conversationId: reqObj.identifiers.conversationId,
+              requestId: 'r_def_2',
+              resumeToken: 'rt_def_2',
+            },
+          },
+        }]));
+        return;
+      }
+
+      if (req.url.includes('/batchexecute')) {
+        const convId = JSON.parse(JSON.parse(new URLSearchParams(body).get('f.req'))[0][0][1])[0];
+        const n = (polls.get(convId) || 0) + 1;
+        polls.set(convId, n);
+
+        if (convId === 'c_disabled_wait') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          if (n <= 2) {
+            // Poll 1: button enabled -> approve; Poll 2: button turned disabled:true while clearing -> must wait, NOT fail!
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: convId, requestId: 'r_root', text: 'working',
+                subcards: [{ cid: 'c_dis_sub', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+                blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://dis-1', disabled: n === 2, origin: ['c_dis_sub', 'r_d', 'rc_d', false] })]),
+              }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_done', parentRequestId: 'r_root', userPrompts: [], text: 'disabled-wait-ok' }),
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_root', text: 'working', subcards: [{ cid: 'c_dis_sub', status: GOAL_STATUS.DONE, isComplete: true }] }),
+            ]]));
+          }
+          return;
+        }
+        if (convId === 'c_dis_sub' || convId === 'c_proj') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[makeHnvqhbTurn({ conversationId: convId, requestId: convId === 'c_proj' ? 'r_p' : 'r_d', text: '', completeFlag: false, candStatus: 1 })]]));
+          return;
+        }
+
+        if (convId === 'c_chain2') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          if (n <= 2) {
+            // Root keeps stale projected card://c1 on poll 2 while c_chain_sub already raised card://c2!
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: convId, requestId: 'r_root', text: 'working',
+                subcards: [{ cid: 'c_chain_sub', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+                blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://c1', origin: ['c_chain_sub', 'r_c1', 'rc_c1', false] })]),
+              }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_done', parentRequestId: 'r_root', userPrompts: [], text: 'chain2-ok' }),
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_root', text: 'working', subcards: [{ cid: 'c_chain_sub', status: GOAL_STATUS.DONE, isComplete: true }] }),
+            ]]));
+          }
+          return;
+        }
+        if (convId === 'c_chain_sub') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: convId, requestId: 'r_c2', text: '', completeFlag: false, candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://c2', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+
+        if (convId === 'c_no_uri') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          if (n === 1 || n === 3) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: convId, requestId: 'r_root', text: 'working',
+                subcards: [{ cid: 'c_nu_sub', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+                blockingCard: makeCand12WithCards([makeCard154({ title: 'Run Command', warning: 'same', approveQuery: 'Allow', origin: ['c_nu_sub', 'r_nu', 'rc_nu', false] })]),
+              }),
+            ]]));
+          } else if (n === 2) {
+            // Clears !t.hasBlocked between card 1 and card 2 -> no-uri key must be pruned so card 2 is approved!
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: convId, requestId: 'r_root', text: 'working', completeFlag: false, candStatus: 1,
+                subcards: [{ cid: 'c_nu_sub', status: GOAL_STATUS.RUNNING, isComplete: false }],
+              }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_done', parentRequestId: 'r_root', userPrompts: [], text: 'no-uri-twice-ok' }),
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_root', text: 'working', subcards: [{ cid: 'c_nu_sub', status: GOAL_STATUS.DONE, isComplete: true }] }),
+            ]]));
+          }
+          return;
+        }
+
+        if (convId === 'c_mixed_quiz') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: convId, requestId: 'r_root', text: 'working',
+              subcards: [{ cid: 'c_mx1', status: GOAL_STATUS.BLOCKED, isComplete: false }, { cid: 'c_mx2', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+              blockingCard: makeCand12WithCards([
+                makeCard154({ uri: 'card://mx-perm', origin: ['c_mx1', 'r_1', 'rc_1', false] }),
+                [['card://mx-quiz'], { 8: ['c_mx2', 'r_2', 'rc_2', false], 151: [[['Confirm deploy?']]] }],
+              ]),
+            }),
+          ]]));
+          return;
+        }
+
+        if (convId === 'c_mixed_dup') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          if (subs.length < 2) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: convId, requestId: 'r_root', text: 'working',
+                subcards: [
+                  { cid: 'c_proj', status: GOAL_STATUS.BLOCKED, isComplete: false },
+                  { cid: 'c_unp', status: GOAL_STATUS.BLOCKED, isComplete: false },
+                  { cid: 'c_unp', status: GOAL_STATUS.BLOCKED, isComplete: false },
+                ],
+                blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://proj', origin: ['c_proj', 'r_p', 'rc_p', false] })]),
+              }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_done', parentRequestId: 'r_root', userPrompts: [], text: 'mixed-dup-ok' }),
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_root', text: 'working', subcards: [{ cid: 'c_proj', status: GOAL_STATUS.DONE, isComplete: true }, { cid: 'c_unp', status: GOAL_STATUS.DONE, isComplete: true }] }),
+            ]]));
+          }
+          return;
+        }
+        if (convId === 'c_unp') {
+          if (n === 1) { res.writeHead(503).end('transient'); return; }
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: convId, requestId: 'r_u', text: '', completeFlag: false, candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://unp-503', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+
+        if (convId === 'c_r1061') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          if (n === 1) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: convId, requestId: 'r_r1061_1', responseId: 'rc_r1061_1', text: '', completeFlag: false, candStatus: 1,
+                blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://r1061', approveQuery: 'Allow' })]),
+              }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_r1061_2', responseId: 'rc_r1061_2', text: 'after-1061-ok', completeFlag: true, candStatus: 2 }),
+            ]]));
+          }
+          return;
+        }
+
+        if (convId === 'c_sub1061') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          if (n === 1) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: convId, requestId: 'r_root', text: 'working',
+                subcards: [{ cid: 'c_s1061', status: GOAL_STATUS.BLOCKED, isComplete: false }],
+                blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://s1061', origin: ['c_s1061', 'r_s1', 'rc_s1', false] })]),
+              }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_done', parentRequestId: 'r_root', userPrompts: [], text: 'sub-1061-once' }),
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_root', text: 'working', subcards: [{ cid: 'c_s1061', status: GOAL_STATUS.DONE, isComplete: true }] }),
+            ]]));
+          }
+          return;
+        }
+
+        if (convId === 'c_defer') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          if (n === 1) {
+            // Lagged hNvQHb: cand[12] not persisted yet! handedOff=true MUST wait graceMs instead of returning "Please confirm command".
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_def_1', responseId: 'rc_def_1', text: 'Please confirm command', completeFlag: true, candStatus: 2 }),
+            ]]));
+          } else if (n === 2) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: convId, requestId: 'r_def_1', responseId: 'rc_def_1', text: 'Please confirm command', completeFlag: false, candStatus: 1,
+                blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://def-1', approveQuery: 'Allow' })]),
+              }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: convId, requestId: 'r_def_2', responseId: 'rc_def_2', text: 'deferred-approved-final', completeFlag: true, candStatus: 2 }),
+            ]]));
+          }
+          return;
+        }
+        res.writeHead(404).end();
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+  });
+
+  const addr = await listen(srv);
+  const origin = `http://127.0.0.1:${addr.port}`;
+  try {
+    // 1) Already-approved card turning disabled:true waits graceMs instead of failing immediately.
+    activeScenario = 'normal'; subs.length = 0;
+    const disRes = await pollTurn(makeAuthSrc(), { conversationId: 'c_disabled_wait', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, graceMs: 500, resumeTokenWaitMs: 0 });
+    assert.equal(disRes.text, 'disabled-wait-ok');
+    assert.equal(subs.length, 1);
+
+    // 2) Stale projected card://c1 on root does not mask chained card://c2 on subagent.
+    subs.length = 0;
+    const chain2Res = await pollTurn(makeAuthSrc(), { conversationId: 'c_chain2', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, graceMs: 500, resumeTokenWaitMs: 0 });
+    assert.equal(chain2Res.text, 'chain2-ok');
+    assert.equal(subs.length, 2);
+
+    // 3) No-uri card cleared on !t.hasBlocked then re-raised with identical title/summary gets approved twice.
+    subs.length = 0;
+    const noUriRes = await pollTurn(makeAuthSrc(), { conversationId: 'c_no_uri', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, graceMs: 500, resumeTokenWaitMs: 0 });
+    assert.equal(noUriRes.text, 'no-uri-twice-ok');
+    assert.equal(subs.length, 2);
+
+    // 4) Mixed approvable + questionnaire returns questionnaire immediately with 0 approval POSTs.
+    subs.length = 0;
+    const mixQuiz = await pollTurn(makeAuthSrc(), { conversationId: 'c_mixed_quiz', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10 });
+    assert.equal(mixQuiz.blockingCard.kind, 'questionnaire');
+    assert.equal(subs.length, 0);
+
+    // 5) Projected + duplicate unprojected subagents with transient 503 retry -> single POST per card.
+    subs.length = 0;
+    const mixDup = await pollTurn(makeAuthSrc(), { conversationId: 'c_mixed_dup', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, graceMs: 500, resumeTokenWaitMs: 0 });
+    assert.equal(mixDup.text, 'mixed-dup-ok');
+    assert.equal(subs.length, 2);
+
+    // 6) Root approval routed then mid-stream 1061 triggers onReanchor immediately and skips duplicate POST.
+    activeScenario = 'root_1061'; subs.length = 0;
+    const reanchors = [];
+    const r1061 = await pollTurn(makeAuthSrc(), { conversationId: 'c_r1061', rootRequestId: 'r_r1061_1', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, resumeTokenWaitMs: 0 }, { onReanchor: c => reanchors.push(c) });
+    assert.equal(r1061.text, 'after-1061-ok');
+    assert.equal(subs.length, 1);
+    assert.equal(reanchors[0].rootRequestId, 'r_r1061_2');
+    assert.equal(reanchors[0].resumeToken, 'rt_r1061_2');
+
+    // 7) Subagent HANDED_OFF + mid-stream 1061 in same stream never duplicate-POSTs.
+    activeScenario = 'sub_1061'; subs.length = 0;
+    const s1061 = await pollTurn(makeAuthSrc(), { conversationId: 'c_sub1061', rootRequestId: 'r_root', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, graceMs: 500, resumeTokenWaitMs: 0 });
+    assert.equal(s1061.text, 'sub-1061-once');
+    assert.equal(subs.length, 1);
+
+    // 8) executeTurn deferApprovalToPoll sets handedOff=true so lagged cand[12] waits instead of returning intro text.
+    activeScenario = 'defer_init'; subs.length = 0;
+    const defRes = await executeTurn(makeAuthSrc(), { prompt: 'start', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, graceMs: 500, resumeTokenWaitMs: 0 });
+    assert.equal(defRes.text, 'deferred-approved-final');
+    assert.equal(subs.filter(x => x.query.text === 'Allow').length, 1);
+  } finally {
+    await closeServer(srv);
+  }
+});
+
+test('audit regressions: server concurrent cancel stops rt_2, takeover modelSpec, follow-up inherits autoApprovePermissions, reconcileCloudStop sees running sibling', async () => {
+  const data = mkdtempSync(join(tmp, 'perm-audit-'));
+  const cfgPath = join(data, 'cfg.json');
+  writeFileSync(cfgPath, JSON.stringify({ maxConcurrent: 2, timeoutMs: 20_000, defaultWaitMs: 5000, maxWaitMs: 10_000, cancelWaitMs: 2000, autoRefresh: false }));
+  writeAuth(data, {
+    authStatus: 'ok',
+    cookie: '__Secure-1PSID=v1; SAPISID=s',
+    authuser: '0',
+    bl: 'boq',
+    graphqlXsrf: 'xsrf-1',
+    updatedAt: Date.now(),
+    models: [{ id: 'cccc3333dddd4444', displayName: 'Neon Pro', modeCategory: 'MODE_CATEGORY_PRO', modeCategoryNum: 3 }],
+  });
+
+  const subCalls = [];
+  const stopTokens = [];
+  const srv = https.createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
+    let body = '';
+    req.setEncoding('utf8').on('data', d => { body += d; });
+    req.on('end', () => {
+      if (req.url.includes('/executeQuery')) {
+        stopTokens.push(JSON.parse(body).variables.input.resumeToken);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{ data: { stopGeneration: { stopped: true } } }]));
+        return;
+      }
+      if (req.url.includes('/executeSubscription')) {
+        const reqObj = JSON.parse(body).variables.input.request;
+        subCalls.push(reqObj);
+        if (reqObj.query.text === 'Allow') {
+          // Delay slightly so gemini_cancel starts stopping rt_1 while approval POST is in flight, then returns rt_2!
+          setTimeout(() => {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify([{
+              data: { generate: { conversationId: 'c_race', requestId: 'r_race_2', resumeToken: 'rt_race_2', phase: 'ROUTED' } },
+            }]));
+          }, 150);
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{
+          data: { generate: { conversationId: reqObj.identifiers.conversationId || 'c_race', requestId: 'r_race_1', resumeToken: 'rt_race_1', phase: 'ROUTED' } },
+        }]));
+        return;
+      }
+      if (req.url.includes('/batchexecute')) {
+        const convId = JSON.parse(JSON.parse(new URLSearchParams(body).get('f.req'))[0][0][1])[0];
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        if (convId === 'c_rec_run') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: convId, requestId: 'r_rr', text: 'working',
+              subcards: [
+                { cid: 'c_blk', status: GOAL_STATUS.BLOCKED, isComplete: false },
+                { cid: 'c_run', status: GOAL_STATUS.RUNNING, isComplete: false },
+              ],
+            }),
+          ]]));
+          return;
+        }
+        if (convId === 'c_takeover_spec') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: convId, requestId: 'r_tk_1', responseId: 'rc_tk_1', text: '', completeFlag: false, candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://tk-1', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+        res.end(makeBatchexecute('hNvQHb', [[
+          makeHnvqhbTurn({
+            conversationId: 'c_race', requestId: 'r_race_1', responseId: 'rc_race_1', text: '', completeFlag: false, candStatus: 1,
+            blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://race-1', approveQuery: 'Allow' })]),
+          }),
+        ]]));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  const addr = await listen(srv);
+  const preload = join(tmp, 'mock-preload-audit.cjs');
+  writeFileSync(preload, `
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const raw = typeof input === 'string' ? input : input.url;
+      if (raw.startsWith('https://gemini.google.com/')) {
+        const u = new URL(raw);
+        return origFetch(process.env.MOCK_HTTP_ORIGIN + u.pathname + u.search, init);
+      }
+      return origFetch(input, init);
+    };
+  `);
+  const client = connectMcp({
+    env: {
+      ...process.env,
+      GEMINI_MCP_DATA_DIR: data,
+      GEMINI_MCP_CONFIG: cfgPath,
+      MOCK_HTTP_ORIGIN: `https://127.0.0.1:${addr.port}`,
+      NODE_EXTRA_CA_CERTS: certs.caCert,
+    },
+    nodeArgs: ['--require', preload],
+  });
+  try {
+    await client.rpc('initialize', { protocolVersion: '2025-11-25' });
+
+    // 1) Cancel racing an in-flight root approval POST waits via cancelGraceTimer and stops rt_race_2!
+    const raced = await client.call('gemini_run', { cwd: ws, model: 'neon', prompt: 'race', waitMs: 0 });
+    await until(() => subCalls.some(x => x.query.text === 'Allow'), 'approval dispatched');
+    const cancelled = await client.call('gemini_cancel', { sessionIds: [raced.sessionId] });
+    assert.equal(cancelled.items[0].status, 'cancelled');
+    assert.equal(cancelled.items[0].cloudStopped, true);
+    assert.ok(stopTokens.includes('rt_race_2'), `expected rt_race_2 in ${JSON.stringify(stopTokens)}`);
+
+    // 2) reconcileCloudStop does NOT mark cloudStopped=true when a sibling subcard is still RUNNING.
+    const stuck = { sessionId: 'g_5555000000000005', runId: 'run_5555000000000005' };
+    publish(data, stuck, 'failed', {
+      conversationId: 'c_rec_run',
+      rootRequestId: 'r_rr', requestId: 'r_rr', resumeToken: '',
+      cloudStopped: false, resumable: true, autoApprovePermissions: true,
+      cwd: ws, model: 'neon', modeCategoryNum: 3, thinkingNum: 2, reasoningEffort: 'high',
+      outputPath: join(data, 'outputs', stuck.runId + '.md'),
+      startedAt: Date.now() - 2000, finishedAt: Date.now() - 1000,
+    });
+    const rec = await client.call('gemini_cancel', { sessionIds: [stuck.sessionId] });
+    assert.equal(rec.items[0].cloudStopped, false);
+
+    // 3) Follow-up turn inherits autoApprovePermissions: false from previous turn in same session.
+    const base = { sessionId: 'g_6666000000000006', runId: 'run_6666000000000006' };
+    publish(data, base, 'completed', {
+      conversationId: 'c_race',
+      rootRequestId: 'r_prev', requestId: 'r_prev', responseId: 'rc_prev', resumeToken: 'rt_prev',
+      cloudStopped: true, resumable: true, autoApprovePermissions: false,
+      cwd: ws, model: 'neon', modeId: 'cccc3333dddd4444', modeCategoryNum: 3, thinkingNum: 2, reasoningEffort: 'high',
+      outputPath: join(data, 'outputs', base.runId + '.md'),
+      startedAt: Date.now() - 2000, finishedAt: Date.now() - 1000,
+    });
+    const follow = await client.call('gemini_run', { sessionId: base.sessionId, cwd: ws, prompt: 'follow up', waitMs: 0 });
+    assert.equal(readRunReadOnly(data, follow.sessionId, follow.runId).autoApprovePermissions, false);
+
+    // 4) maybeTakeover reconstructs full modelSpec (modeId + modeCategory + thinkingLevel).
+    const tk = { sessionId: 'g_7777000000000007', runId: 'run_7777000000000007' };
+    publish(data, tk, 'running', {
+      conversationId: 'c_takeover_spec',
+      rootRequestId: 'r_tk_1', requestId: 'r_tk_1', responseId: 'rc_tk_1', resumeToken: 'rt_tk_1',
+      ownerPid: 999999, resumable: true, autoApprovePermissions: true,
+      cwd: ws, model: 'neon', modeId: 'cccc3333dddd4444', modeCategoryNum: 3, thinkingNum: 2, reasoningEffort: 'high',
+      outputPath: join(data, 'outputs', tk.runId + '.md'),
+      startedAt: Date.now() - 2000, updatedAt: Date.now() - 1000,
+    });
+    const beforeTk = subCalls.length;
+    await client.call('gemini_wait', { targets: [tk], waitMs: 3000 });
+    const tkApproval = subCalls.slice(beforeTk).find(x => x.query.text === 'Allow');
+    assert.ok(tkApproval, 'expected takeover approval POST');
+    assert.equal(tkApproval.requestedModeId, 'cccc3333dddd4444');
+    assert.equal(tkApproval.requestedModeCategory, 'MODE_CATEGORY_PRO');
+    assert.equal(tkApproval.requestedThinkingLevel, 'THINKING_LEVEL_EXTENDED');
+  } finally {
+    await client.close();
+    await closeServer(srv);
+  }
+});
+
+test('recheck regressions: P1-1..P1-4 & P2-1 (two-frame responseId, chained root defer, cancelSignal 500 abort, ancestor text+card)', async () => {
+  // P2-1: ancestor with non-empty text AND its own blockingCard followed by empty wakeup preserves blockingCard.
+  const wakeAfterTextCard = parseHnvqhbResponse(makeBatchexecute('hNvQHb', [[
+    makeHnvqhbTurn({ conversationId: 'c_p21', requestId: 'r_wake', parentRequestId: 'r_root', userPrompts: [], text: '', completeFlag: true, candStatus: 2, timestamp: [1798785010, 0] }),
+    makeHnvqhbTurn({
+      conversationId: 'c_p21', requestId: 'r_root', responseId: 'rc_root', text: 'Are you sure?', completeFlag: true, candStatus: 2, timestamp: [1798785000, 0],
+      blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://p21', approveQuery: 'Allow' })]),
+    }),
+  ]]), { rootReqId: 'r_root' });
+  assert.equal(wakeAfterTextCard.turn.blockingCard.uri, 'card://p21');
+
+  const modelSpec = { modeCategoryNum: 3, modeCategory: 'MODE_CATEGORY_PRO', thinkingNum: 1, thinkingLevel: 'THINKING_LEVEL_STANDARD', modeId: 'e6fa609c3fa255c0' };
+  const makeAuthSrc = () => ({ get: () => ({ cookie: 'c=1', authuser: '0', bl: 'boq', graphqlXsrf: 'ok', updatedAt: 1 }), recover: async () => null });
+  let mode = '';
+  let polls = 0;
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8').on('data', d => { body += d; });
+    req.on('end', () => {
+      if (req.url.includes('/executeSubscription')) {
+        if (mode === 'two_frame') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([
+            { data: { generate: { conversationId: 'c_2f', requestId: 'r_2f_2', resumeToken: 'rt_2f_2', phase: 'ROUTED' } } },
+            {
+              data: {
+                generate: {
+                  conversationId: 'c_2f', requestId: 'r_2f_2', phase: 'COMPLETED',
+                  turn: {
+                    currentTurnIdentifiers: { conversationId: 'c_2f', requestId: 'r_2f_2', responseId: 'rc_2f_2' },
+                    response: { selectedResponseId: 'rc_2f_2', modelResponses: [{ responseId: 'rc_2f_2', markdownResponse: 'two-frame-done' }] },
+                  },
+                },
+              },
+            },
+          ]));
+          return;
+        }
+        if (mode === 'chain_root_defer') {
+          const reqObj = JSON.parse(body).variables.input.request;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          if (reqObj.identifiers.parentRequestId === 'r_cd_1') {
+            res.end(JSON.stringify([{
+              data: {
+                generate: {
+                  conversationId: 'c_cd', requestId: 'r_cd_2', resumeToken: 'rt_cd_2', phase: 'COMPLETED',
+                  turn: {
+                    currentTurnIdentifiers: { conversationId: 'c_cd', requestId: 'r_cd_2', responseId: 'rc_cd_2' },
+                    response: {
+                      selectedResponseId: 'rc_cd_2',
+                      modelResponses: [{ responseId: 'rc_cd_2', markdownResponse: 'Confirm #2', extra: { 154: [null, 'Run Command', 'Unsafe', null, null, null, [['Allow', [null, null, null, 'Allow']]], null, null, 1] } }],
+                    },
+                  },
+                },
+              },
+            }]));
+          } else {
+            res.end(JSON.stringify([{
+              data: { generate: { conversationId: 'c_cd', requestId: 'r_cd_3', resumeToken: 'rt_cd_3', phase: 'ROUTED' } },
+            }]));
+          }
+          return;
+        }
+        if (mode === 'cancel_500') {
+          res.writeHead(500).end('boom');
+          return;
+        }
+      }
+      if (req.url.includes('/batchexecute')) {
+        polls++;
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        if (mode === 'two_frame') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_2f', requestId: 'r_2f_1', responseId: 'rc_2f_1', text: '', completeFlag: false, candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://2f-1', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+        if (mode === 'chain_root_defer') {
+          if (polls === 1) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: 'c_cd', requestId: 'r_cd_1', responseId: 'rc_cd_1', text: '', completeFlag: false, candStatus: 1,
+                blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://cd-1', approveQuery: 'Allow' })]),
+              }),
+            ]]));
+          } else if (polls === 2) {
+            // Lagged hNvQHb on r_cd_2: text present, cand[12] not yet persisted -> curHandedOff=true waits graceMs!
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: 'c_cd', requestId: 'r_cd_2', responseId: 'rc_cd_2', text: 'Confirm #2', completeFlag: true, candStatus: 2 }),
+            ]]));
+          } else if (polls === 3) {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({
+                conversationId: 'c_cd', requestId: 'r_cd_2', responseId: 'rc_cd_2', text: 'Confirm #2', completeFlag: false, candStatus: 1,
+                blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://cd-2', approveQuery: 'Allow' })]),
+              }),
+            ]]));
+          } else {
+            res.end(makeBatchexecute('hNvQHb', [[
+              makeHnvqhbTurn({ conversationId: 'c_cd', requestId: 'r_cd_3', responseId: 'rc_cd_3', text: 'chained-root-ok', completeFlag: true, candStatus: 2 }),
+            ]]));
+          }
+          return;
+        }
+        if (mode === 'cancel_500') {
+          res.end(makeBatchexecute('hNvQHb', [[
+            makeHnvqhbTurn({
+              conversationId: 'c_c5', requestId: 'r_c5_1', responseId: 'rc_c5_1', text: '', completeFlag: false, candStatus: 1,
+              blockingCard: makeCand12WithCards([makeCard154({ uri: 'card://c5-1', approveQuery: 'Allow' })]),
+            }),
+          ]]));
+          return;
+        }
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  const addr = await listen(srv);
+  const origin = `http://127.0.0.1:${addr.port}`;
+  try {
+    // P1-4: 2-frame root approval preserves responseId from Frame 1.
+    mode = 'two_frame'; polls = 0;
+    const reanchors = [];
+    const r2f = await pollTurn(makeAuthSrc(), { conversationId: 'c_2f', rootRequestId: 'r_2f_1', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, resumeTokenWaitMs: 0 }, { onReanchor: c => reanchors.push(c) });
+    assert.equal(r2f.text, 'two-frame-done');
+    assert.equal(r2f.responseId, 'rc_2f_2');
+    assert.equal(reanchors.at(-1).responseId, 'rc_2f_2');
+
+    // P1-3: Chained 2nd root permission card sets curHandedOff=true and waits for lagged cand[12].
+    mode = 'chain_root_defer'; polls = 0;
+    const rcd = await pollTurn(makeAuthSrc(), { conversationId: 'c_cd', rootRequestId: 'r_cd_1', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, graceMs: 500, resumeTokenWaitMs: 0 });
+    assert.equal(rcd.text, 'chained-root-ok');
+    assert.equal(rcd.requestId, 'r_cd_3');
+
+    // P1-2: cancelSignal aborted while root approval returns HTTP 500 aborts cleanly (NOT needs_input) and resets dispatch.
+    mode = 'cancel_500'; polls = 0;
+    const cancelCtrl = new AbortController();
+    let resets = 0;
+    const rc5 = await pollTurn(
+      makeAuthSrc(),
+      { conversationId: 'c_c5', rootRequestId: 'r_c5_1', autoApprovePermissions: true, modelSpec, origin, pollIntervalMs: 10, cancelSignal: cancelCtrl.signal },
+      {
+        onApprovalDispatch: () => { cancelCtrl.abort('cancel'); },
+        onApprovalDispatchReset: () => { resets++; },
+      },
+    );
+    assert.equal(rc5.aborted, true);
+    assert.equal(rc5.blockingCard, null);
+    assert.ok(resets >= 1);
+  } finally {
     await closeServer(srv);
   }
 });

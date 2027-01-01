@@ -37,6 +37,14 @@ export const GOAL_STATUS = {
   RUNNING: 4,
 };
 
+// Official RemyConfirmationCard cardStyle enum.
+export const CARD_STYLE = {
+  PERMISSION: 1,
+  DRAFT_APPROVAL: 2,
+  TRANSPARENT: 3,
+  HORIZONTAL_MEDIA: 4,
+};
+
 export const MODE_CATEGORY = {
   fast: 1,
   thinking: 2,
@@ -287,6 +295,7 @@ export function buildSubscribeBody({
   modelSpec,
   identifiers = {},
   attachments = [],
+  remyMetadata = null,
 }) {
   const ids = {};
   if (identifiers.conversationId) {
@@ -308,6 +317,7 @@ export function buildSubscribeBody({
     clientTurnId: turnId,
     identifiers: ids,
   };
+  if (remyMetadata && typeof remyMetadata === 'object') reqObj.remyMetadata = remyMetadata;
   if (modelSpec.modeId) reqObj.requestedModeId = modelSpec.modeId;
   if (modelSpec.modeCategoryNum > 0) reqObj.requestedModeCategory = modelSpec.modeCategory;
   if (modelSpec.thinkingNum > 0) reqObj.requestedThinkingLevel = modelSpec.thinkingLevel;
@@ -430,33 +440,84 @@ export function createJsonObjectStreamParser({ maxObjectBytes = 4 * 1024 * 1024 
   };
 }
 
-export function detectBlockingCard(node) {
-  if (!node || typeof node !== 'object') return null;
+export function isAutoApprovablePermissionCard(card) {
+  return Boolean(
+    card &&
+    card.kind === 'action_card' &&
+    card.cardStyle === CARD_STYLE.PERMISSION &&
+    card.approveQuery &&
+    !card.disabled,
+  );
+}
+
+export function detectBlockingCards(node, conversationId = '', out = [], uri = '') {
+  if (!node || typeof node !== 'object') return out;
   if (Array.isArray(node)) {
-    for (const item of node) {
-      const hit = detectBlockingCard(item);
-      if (hit) return hit;
+    if (
+      node.length === 2 &&
+      Array.isArray(node[0]) && node[0].length === 1 && typeof node[0][0] === 'string' &&
+      node[1] && typeof node[1] === 'object' && !Array.isArray(node[1])
+    ) {
+      return detectBlockingCards(node[1], conversationId, out, node[0][0]);
     }
-    return null;
+    for (const item of node) detectBlockingCards(item, conversationId, out, uri);
+    return out;
   }
+  const origin = Array.isArray(node['8']) ? node['8'] : null;
+  const originRequestId = typeof origin?.[1] === 'string' && origin[1] ? origin[1] : '';
+  const originResponseId = typeof origin?.[2] === 'string' && origin[2] ? origin[2] : '';
+  const cardMeta = (fallbackSubCid = '') => {
+    const rawSubCid = (typeof origin?.[0] === 'string' && origin[0]) || fallbackSubCid;
+    const isSubagent = Boolean(rawSubCid && conversationId && rawSubCid !== conversationId);
+    return {
+      ...(uri ? { uri } : {}),
+      ...(originRequestId ? { originRequestId } : {}),
+      ...(originResponseId ? { originResponseId } : {}),
+      ...(isSubagent ? { subagentCid: rawSubCid, ...(originRequestId ? { subagentTurnId: originRequestId } : {}) } : {}),
+    };
+  };
   if (Array.isArray(node['151']) && node['151'].length) {
+    if (origin?.[3] === true) return out;
     const qs = Array.isArray(node['151'][0]) ? node['151'][0] : node['151'];
     const first = Array.isArray(qs?.[0]) ? String(qs[0][0] || '').trim() : '';
-    if (first) return { kind: 'questionnaire', title: first, summary: `Questionnaire (${qs.length} question(s)): ${first}` };
+    if (first) {
+      out.push({
+        kind: 'questionnaire',
+        title: first,
+        summary: `Questionnaire (${qs.length} question(s)): ${first}`,
+        ...cardMeta(),
+      });
+      return out;
+    }
   }
   if (Array.isArray(node['154']) && node['154'].length >= 3) {
+    if (origin?.[3] === true) return out;
     const p = node['154'];
     const title = String(p[1] || 'Action confirmation').trim();
     const warning = String(p[2] || '').trim();
-    return { kind: 'action_card', title, summary: warning ? `${title}: ${warning}` : title };
+    const btn = Array.isArray(p[6]) ? p[6][0] : null;
+    const approveQuery = typeof btn?.[1]?.[3] === 'string' ? btn[1][3].trim() : '';
+    const disabled = btn?.[2] === true;
+    const cardStyle = typeof p[9] === 'number' ? p[9] : null;
+    out.push({
+      kind: 'action_card',
+      title,
+      summary: warning ? `${title}: ${warning}` : title,
+      ...(cardStyle !== null ? { cardStyle } : {}),
+      ...(approveQuery ? { approveQuery } : {}),
+      ...(disabled ? { disabled: true } : {}),
+      ...cardMeta(typeof p[18] === 'string' ? p[18] : ''),
+    });
+    return out;
   }
   for (const v of Object.values(node)) {
-    if (v && typeof v === 'object') {
-      const hit = detectBlockingCard(v);
-      if (hit) return hit;
-    }
+    if (v && typeof v === 'object') detectBlockingCards(v, conversationId, out);
   }
-  return null;
+  return out;
+}
+
+export function detectBlockingCard(node, conversationId = '') {
+  return detectBlockingCards(node, conversationId)[0] || null;
 }
 
 export function formatErrorCode(err) {
@@ -490,7 +551,7 @@ export function formatErrorCode(err) {
   return code == null ? 'UNKNOWN' : String(code);
 }
 
-export function extractFrameSnapshot(item) {
+export function extractFrameSnapshot(item, fallbackConversationId = '') {
   const snap = {
     phase: '',
     conversationId: '',
@@ -553,7 +614,8 @@ export function extractFrameSnapshot(item) {
     else if (typeof chosen.textResponse?.text === 'string' && chosen.textResponse.text.trim()) snap.text = chosen.textResponse.text;
     else if (typeof chosen.textResponse === 'string' && chosen.textResponse.trim()) snap.text = chosen.textResponse;
   }
-  snap.blockingCard = detectBlockingCard(chosen) || detectBlockingCard(resp);
+  const cardCid = snap.conversationId || fallbackConversationId;
+  snap.blockingCard = detectBlockingCard(chosen, cardCid) || detectBlockingCard(resp, cardCid);
   return snap;
 }
 
@@ -598,7 +660,7 @@ function decodeHnvqhbTurn(t) {
   const cand = Array.isArray(cands[0]) && typeof cands[0][0] === 'string'
     ? cands[0]
     : (typeof cands[0] === 'string' ? cands : []);
-  const subcards = [];
+  const rawSubcards = [];
   let hasBlockedGoal = false;
   for (const item of Array.isArray(t3[4]) ? t3[4] : []) {
     const s12 = item?.[12];
@@ -606,7 +668,7 @@ function decodeHnvqhbTurn(t) {
     if (Array.isArray(s12[10])) {
       for (const sc of s12[10]) {
         if (!Array.isArray(sc)) continue;
-        subcards.push({
+        rawSubcards.push({
           cid: typeof sc[1] === 'string' ? sc[1] : '',
           status: typeof sc[2]?.[4]?.[0] === 'number' ? sc[2][4][0] : null,
           isComplete: sc[2]?.[13] === true,
@@ -616,9 +678,31 @@ function decodeHnvqhbTurn(t) {
       hasBlockedGoal = true;
     }
   }
+  // Deduplicate subcards by cid keeping the last reported state.
+  const subcardByCid = new Map();
+  const subcards = [];
+  for (const sc of rawSubcards) {
+    if (!sc.cid) subcards.push(sc);
+    else subcardByCid.set(sc.cid, sc);
+  }
+  subcards.push(...subcardByCid.values());
+  const settledSubCids = new Set(
+    subcards
+      .filter(sc => sc.isComplete || sc.status === GOAL_STATUS.DONE || sc.status === GOAL_STATUS.FAILED)
+      .map(sc => sc.cid)
+      .filter(Boolean),
+  );
+  const conversationId = String(ids[0] || '');
+  const blockingCards = (cand[12] ? detectBlockingCards(cand[12], conversationId) : [])
+    .filter(c => !(c.subagentCid && settledSubCids.has(c.subagentCid)));
+  const blockedSubagentCids = [...new Set(
+    subcards
+      .filter(sc => sc.status === GOAL_STATUS.BLOCKED && !sc.isComplete && sc.cid)
+      .map(sc => sc.cid),
+  )];
   const ts = Array.isArray(t[4]) ? [Number(t[4][0] || 0), Number(t[4][1] || 0)] : [0, 0];
   return {
-    conversationId: String(ids[0] || ''),
+    conversationId,
     requestId: String(ids[1] || ''),
     responseId: typeof cand[0] === 'string' ? cand[0] : '',
     parentRequestId: parentReqId,
@@ -630,6 +714,7 @@ function decodeHnvqhbTurn(t) {
     completeFlag: t3[9] === true || t3[9] === 1,
     stoppedFlag: t3[10] === true || t3[10] === 1,
     subcards,
+    blockedSubagentCids,
     hasBlockedGoal,
     modelAttributionName: typeof t3[21] === 'string' ? t3[21] : '',
     modeCatNum: typeof t3[24] === 'number' ? t3[24] : null,
@@ -638,7 +723,8 @@ function decodeHnvqhbTurn(t) {
     thoughtHeaders: typeof cand[37]?.[0]?.[0] === 'string'
       ? cand[37][0][0].split('\n').map(s => s.trim()).filter(Boolean)
       : [],
-    blockingCard: cand[12] ? detectBlockingCard(cand[12]) : null,
+    blockingCards,
+    blockingCard: blockingCards[0] || null,
   };
 }
 
@@ -656,7 +742,7 @@ export function parseValidXsrfToken(raw, contentType = '') {
 
 export function parseHnvqhbResponse(
   rawText,
-  { rootReqId = '', targetReqId = '', targetRespId = '', clientTurnId = '' } = {},
+  { rootReqId = '', targetReqId = '', targetRespId = '', clientTurnId = '', latest = false } = {},
 ) {
   const raw = String(rawText || '');
   if (/^\s*</.test(raw)) {
@@ -698,30 +784,47 @@ export function parseHnvqhbResponse(
     return { authExpired: true, turn: null, errorCode: 'login_redirect' };
   }
   const anchorReqId = rootReqId || targetReqId;
-  if (!anchorReqId && !targetRespId && !clientTurnId) return { authExpired: false, turn: null };
+  if (!anchorReqId && !targetRespId && !clientTurnId && !latest) return { authExpired: false, turn: null };
 
   // hNvQHb returns newest-first; reverse to chronological order.
   const turns = rawTurns.map(decodeHnvqhbTurn).filter(Boolean).reverse();
-  const root = anchorReqId
-    ? (
-        turns.find(t => t.requestId === anchorReqId) ||
-        (targetRespId && turns.find(t => t.responseId === targetRespId && t.isSystemContinuation && t.parentRequestId === anchorReqId)) ||
-        null
-      )
-    : (
-        (targetRespId && turns.find(t => t.responseId === targetRespId)) ||
-        (clientTurnId && turns.find(t => t.clientTurnId === clientTurnId)) ||
-        null
-      );
+  let root;
+  if (anchorReqId) {
+    root = turns.find(t => t.requestId === anchorReqId) ||
+      (targetRespId && turns.find(t => t.responseId === targetRespId && t.isSystemContinuation && t.parentRequestId === anchorReqId)) ||
+      null;
+  } else {
+    root = (targetRespId && turns.find(t => t.responseId === targetRespId)) ||
+      (clientTurnId && turns.find(t => t.clientTurnId === clientTurnId)) ||
+      null;
+    if (!root && latest) {
+      root = turns.findLast(t => !t.isSystemContinuation) || turns.at(-1) || null;
+      if (root?.isSystemContinuation) {
+        const seen = new Set(root.requestId ? [root.requestId] : []);
+        while (root.parentRequestId && !seen.has(root.parentRequestId)) {
+          const parent = turns.find(t => t.requestId === root.parentRequestId);
+          if (!parent) break;
+          seen.add(parent.requestId);
+          root = parent;
+        }
+      }
+    }
+  }
   if (!root) return { authExpired: false, turn: null };
 
   // Walk immutable root -> system continuation chain; pick latest surviving sibling by timestamp.
   const hasOpen = list => list.some(
     sc => !sc.isComplete && sc.status !== GOAL_STATUS.DONE && sc.status !== GOAL_STATUS.FAILED,
   );
+  const hasRunning = list => list.some(
+    sc => !sc.isComplete && sc.status !== GOAL_STATUS.DONE && sc.status !== GOAL_STATUS.FAILED && sc.status !== GOAL_STATUS.BLOCKED,
+  );
   let cur = root;
   let sawSubcards = cur.subcards.length > 0;
   let ancestorHasOpenSubcards = false;
+  let ancestorHasRunningSubcards = false;
+  let ancestorBlockingCards = [];
+  let ancestorBlockedSubagentCids = [];
   const visited = new Set(cur.requestId ? [cur.requestId] : []);
   const ancestorReqIds = [];
   for (;;) {
@@ -733,21 +836,43 @@ export function parseHnvqhbResponse(
     children.sort((a, b) => compareTimestamp(a.timestamp, b.timestamp));
     const next = children.at(-1);
     ancestorReqIds.push(cur.requestId);
-    ancestorHasOpenSubcards ||= hasOpen(cur.subcards);
+    if (cur.subcards.length > 0) {
+      ancestorHasOpenSubcards = hasOpen(cur.subcards);
+      ancestorHasRunningSubcards = hasRunning(cur.subcards);
+      ancestorBlockedSubagentCids = cur.blockedSubagentCids;
+      ancestorBlockingCards = cur.blockingCards;
+    } else if (cur.text.trim() || cur.stoppedFlag) {
+      ancestorHasOpenSubcards = false;
+      ancestorHasRunningSubcards = false;
+      ancestorBlockedSubagentCids = [];
+      ancestorBlockingCards = cur.stoppedFlag ? [] : cur.blockingCards;
+    } else if (cur.blockingCards.length > 0) {
+      ancestorBlockingCards = cur.blockingCards;
+    }
     visited.add(next.requestId);
     cur = next;
     sawSubcards ||= cur.subcards.length > 0;
   }
 
   // Frontier-turn authority when cur has text or reports its own subcards (immune to stale unhydrated ancestor subcards);
-  // for empty, subcard-less intermediate wakeup continuations, inherit open ancestor subcards so remaining subagents finish.
+  // for empty, subcard-less intermediate wakeup continuations, inherit open ancestor subcards and unresolved blocking state.
+  const inheritAncestor = !cur.subcards.length && !cur.text.trim() && !cur.stoppedFlag;
   const hasOpenSubcards = cur.subcards.length > 0
     ? hasOpen(cur.subcards)
-    : (!cur.text.trim() && !cur.stoppedFlag && ancestorHasOpenSubcards);
+    : (inheritAncestor && ancestorHasOpenSubcards);
+  const hasRunningSubcards = cur.subcards.length > 0
+    ? hasRunning(cur.subcards)
+    : (inheritAncestor && ancestorHasRunningSubcards);
+  const blockingCards = cur.blockingCards.length > 0
+    ? cur.blockingCards
+    : (inheritAncestor ? ancestorBlockingCards : []);
+  const blockedSubagentCids = cur.subcards.length > 0
+    ? cur.blockedSubagentCids
+    : (inheritAncestor ? ancestorBlockedSubagentCids : []);
   const hasBlocked = Boolean(
-    cur.blockingCard ||
+    blockingCards.length ||
       cur.hasBlockedGoal ||
-      cur.subcards.some(sc => sc.status === GOAL_STATUS.BLOCKED),
+      blockedSubagentCids.length,
   );
   const isStopped = Boolean(cur.stoppedFlag && !cur.text.trim());
 
@@ -767,9 +892,12 @@ export function parseHnvqhbResponse(
       hasSubcards: sawSubcards,
       curHasSubcards: cur.subcards.length > 0,
       hasOpenSubcards,
+      hasRunningSubcards,
       hasBlocked,
+      blockedSubagentCids,
       thoughtHeaders: cur.thoughtHeaders,
-      blockingCard: cur.blockingCard,
+      blockingCards,
+      blockingCard: blockingCards[0] || null,
       modelAttributionName: cur.modelAttributionName,
       modeCatNum: cur.modeCatNum,
       thinkingNum: cur.thinkingNum,
